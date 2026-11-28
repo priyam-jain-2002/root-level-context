@@ -3,11 +3,14 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=22" },
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "test": "node --test",
     "install-skills": "node scripts/install-skills.mjs",
-    "benchmark:ollama": "node scripts/benchmark-ollama.mjs"
+    "benchmark:ollama": "node scripts/benchmark-ollama.mjs",
+    "install-continuity": "node skills/root-level-context/scripts/install-continuity.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2"

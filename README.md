@@ -1,8 +1,18 @@
 # Root-level context
 
-Save the current state of a task once. Resume it in your existing AI client with a short, named checkpoint. The checkpoint lives on your computer and contains the goal, decisions, evidence, blockers, and next action.
+Continue the latest work between Codex and Claude Code by opening the other client in the same checkout and saying **continue**. Native hooks record the submitted request before model inference, so context can survive a quota failure. Named checkpoints remain available for other clients.
 
-## Install on macOS or Linux
+## Install with skills.sh
+
+```sh
+npx skills add priyam-jain-2002/root-level-context --skill root-level-context -a codex claude-code
+```
+
+Run this from the checkout you want to use. Once installed, ask the skill to **set up automatic continuation in this checkout**. It will configure the project hooks and explain the one-time Codex hook review. For a local Claude Code fallback, ask it to use an installed Ollama model. The [setup and verification instructions](skills/root-level-context/references/automatic.md) also work from the shell.
+
+To verify, submit a prompt with a distinctive detail in one client. Open the other client in the same checkout and type only `continue`. The receiver gets recent conversation text and the latest request. For unrelated tasks in parallel, use separate checkouts or Git worktrees.
+
+## Develop on macOS or Linux
 
 Use Node.js 22 or newer. Clone into a directory you intend to keep. For an initial review checkout, use the branch attached to the pull request.
 
@@ -16,7 +26,7 @@ npm run install-skills -- codex claude
 
 The last command links the skill into your personal Codex and Claude Code skills directories. It recognizes its own existing link and refuses to replace a different skill. Select just `codex` or `claude` to install for one client. Open a fresh session after installing. The shell commands below also work without installing either skill.
 
-## Continue a task
+## Use a named checkpoint with other clients
 
 1. In the source client, ask it to save a handoff for a task ID you choose, such as `release-check`. In Codex invoke `$root-level-context`. In Claude Code invoke `/root-level-context`. In a chat with no approved local write access, ask for a short Markdown checkpoint and save the reviewed text with the CLI.
 2. In the receiving client, ask it to “Continue release-check.” With the skill installed, the task ID is enough. In a project where the task ID is already established, “Continue with this” is sufficient. Separate tasks use separate IDs.
@@ -85,7 +95,7 @@ checkpoint_prompt=$(node "$PWD/skills/root-level-context/scripts/handoff.mjs" \
 
 ## History recovery and design decisions
 
-The live handoff uses a short checkpoint the source client explicitly saves. For a missing decision or evidence in older coding sessions, use a local history tool to recover the relevant excerpt and review it before saving a checkpoint. SessionFlow is the strongest candidate for automatic Codex ↔ Claude Code continuation. RelayHistory offers a token-budgeted export. See the [upstream tools and verification](decision.d/002-open-source-and-native-surfaces.md) and the [checkpoint and privacy decision](decision.d/001-task-checkpoints.md).
+The automatic hook reuses sessionFlow's native transcript readers. For missing evidence in older sessions, use a local history tool to recover the relevant excerpt and review it before saving a named checkpoint. RelayHistory offers scoped search and token-budgeted export. See the [automatic continuity decision](decision.d/004-automatic-continuity.md), [upstream tools](decision.d/002-open-source-and-native-surfaces.md), and [named checkpoints](decision.d/001-task-checkpoints.md).
 
 ## Benchmark
 
