@@ -136,7 +136,7 @@ test('two active tasks require a choice and an existing session stays bound to i
 });
 
 test('a real failed test and dirty file survive beyond 48 hours and transcript deletion', { skip: !voyagerAvailable }, (t) => {
-  const { base, project, event } = setup(t);
+  const { base, project, event, rawEvent } = setup(t);
   const git = (...argv) => execFileSync('git', ['-C', project, ...argv]);
   const modulePath = join(project, 'flags.mjs');
   const testFile = join(project, 'flags.test.mjs');
@@ -168,6 +168,8 @@ test('a real failed test and dirty file survive beyond 48 hours and transcript d
   const source = join(state, readdirSync(state).find((file) => file.startsWith('codex-')));
   const saved = JSON.parse(readFileSync(source, 'utf8'));
   writeFileSync(source, JSON.stringify({ ...saved, updated: Date.now() / 1000 - 90 * 86_400 }));
+  const listing = rawEvent('claude', 'list handoff tasks');
+  assert.match(listing.reason, /62c32888.*first spelling/);
   const handoff = event('claude', 'continue');
   assert.match(handoff, /first spelling/);
   assert.match(handoff, /flags\.mjs/);

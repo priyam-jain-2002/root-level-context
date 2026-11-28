@@ -25,6 +25,7 @@ CONTINUE = re.compile(
 )
 RECENT_SECONDS = 48 * 60 * 60
 TASK_SELECTION = re.compile(r"(?:please\s+)?continue task ([a-f0-9-]{8,36})[.!?]*", re.I)
+TASK_LIST = re.compile(r"(?:list|show) handoff tasks[.!?]*", re.I)
 MAX_TRANSCRIPT_BYTES = 20 * 1024 * 1024
 MAX_CONTEXT_BYTES = 4_096
 PROVIDER_NOTICE = re.compile(r"^<(?:task-notification|system-reminder|local-command-(?:stdout|stderr))>")
@@ -230,19 +231,32 @@ def checkout_sessions(state: Path, branch: str) -> list[tuple[Provider, Session]
     return records
 
 
-def select(
-    records: list[tuple[Provider, Session]], provider: Provider, own: Session | None,
-    requested: str | None, now: float,
-) -> tuple[Session | None, str]:
+def latest_tasks(records: list[tuple[Provider, Session]]) -> dict[str, tuple[Provider, Session]]:
     latest: dict[str, tuple[Provider, Session]] = {}
     for client, record in records:
         before = latest.get(record.task)
         if before is None or before[1].updated < record.updated:
             latest[record.task] = (client, record)
+    return latest
+
+
+def task_labels(records: list[Session]) -> str:
+    labels = []
+    for item in sorted(records, key=lambda s: s.updated, reverse=True)[:12]:
+        title = " ".join((item.goal or item.prompt).split())
+        label = short(title, 100) if title and not PRIVATE.search(title) else "Task"
+        labels.append(f"{item.task[:8]}  {label}")
+    return "\n".join(labels)
+
+
+def select(
+    records: list[tuple[Provider, Session]], provider: Provider, own: Session | None,
+    requested: str | None, now: float,
+) -> tuple[Session | None, str]:
     if requested and own and not own.task.startswith(requested):
         return None, "Open a fresh chat before continuing a different task in this checkout."
     candidates = [
-        item for client, item in latest.values()
+        item for client, item in latest_tasks(records).values()
         if client != provider and (not own or item.task == own.task)
         and (not requested or item.task.startswith(requested))
     ]
@@ -252,12 +266,7 @@ def select(
     if len(candidates) == 1:
         return candidates[0], ""
     if candidates:
-        labels = []
-        for item in sorted(candidates, key=lambda s: s.updated, reverse=True)[:8]:
-            title = " ".join((item.goal or item.prompt).split())
-            label = short(title, 100) if title and not PRIVATE.search(title) else "Task"
-            labels.append(f"{item.task[:8]}  {label}")
-        return None, "Several tasks fit this checkout. In a fresh chat, use continue task <id>.\n" + "\n".join(labels)
+        return None, "Several tasks fit this checkout. In a fresh chat, use continue task <id>.\n" + task_labels(candidates)
     return None, "No transferable task matches that ID in this checkout." if requested else ""
 
 
@@ -297,6 +306,10 @@ def handoff(
         own = None
     other_provider: Provider = "claude" if provider == "codex" else "codex"
     now = time.time()
+    if TASK_LIST.fullmatch(prompt.strip()):
+        records = [item for _, item in latest_tasks(checkout_sessions(state, branch)).values()]
+        return {"systemMessage": ("Known tasks in this checkout:\n" + task_labels(records))
+                if records else "No handoff tasks have been recorded in this checkout."}
     explicit = TASK_SELECTION.fullmatch(prompt.strip())
     if not isinstance(transcript, str):
         transcript = own.transcript if own else None

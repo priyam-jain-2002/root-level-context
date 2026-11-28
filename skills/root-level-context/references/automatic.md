@@ -16,7 +16,7 @@ Start both clients in the checkout. In Codex, review the one new `UserPromptSubm
 
 To verify, tell the source client “When I say continue, reply with the marker violet-716.” Submit that prompt, open the other client in the same checkout, and type only `continue`. It should use the marker. The source hook runs before inference, so the switch remains possible if the source request fails with a quota error. A normal first prompt in the receiving client starts its own work.
 
-The hook keeps task records by checkout, branch, and session. Bare `continue` follows a task already attached to the current chat or a unique task on the other client. If several recent tasks qualify, the hook pauses and lists their titles and IDs. In a fresh chat, use `continue task <id>`. Older tasks remain selectable. Independent changes in the same working tree still share files, so use separate worktrees where file edits can overlap.
+The hook keeps task records by checkout, branch, and session. Bare `continue` follows a task already attached to the current chat or a unique task on the other client. If several recent tasks qualify, the hook pauses and lists their titles and IDs. In a fresh chat, use `continue task <id>`. Use `list handoff tasks` to see recent and older task IDs. Independent changes in the same working tree still share files, so use separate worktrees where file edits can overlap.
 
 The handoff includes the original goal, recent turns, changed paths, and selected test failures within 4,096 UTF-8 bytes. The first transfer saves that bounded evidence locally for later recovery. Git and the current working tree remain the source of truth.
 
