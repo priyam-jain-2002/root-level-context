@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { spawnSync, execFileSync } from 'node:child_process';
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync, execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { test } from 'node:test';
@@ -10,8 +10,12 @@ const script = fileURLToPath(new URL('../skills/root-level-context/scripts/conti
 const python = process.env.ROOT_LEVEL_CONTEXT_TEST_PYTHON || 'python3';
 const pythonAvailable = spawnSync(python, ['--version']).status === 0;
 const voyagerAvailable = spawnSync(python, ['-c', 'import voyager']).status === 0;
+if (process.env.ROOT_LEVEL_CONTEXT_TEST_REQUIRE_VOYAGER === '1') {
+  assert.ok(voyagerAvailable, 'CI requires the pinned transcript adapters.');
+}
 const codexSession = '62c32888-e0a1-4c3c-ac1e-f229fb6c62cf';
 const claudeSession = 'a4eea333-fba4-46a1-b041-f0ebf7d015fd';
+const secondSession = 'dab3a1d9-2e3e-4120-bf09-ab177da764ae';
 
 function setup(t) {
   const base = realpathSync(mkdtempSync(join(tmpdir(), 'continuity-test-')));
@@ -22,8 +26,8 @@ function setup(t) {
     execFileSync('git', ['init', '-q', directory]);
   }
 
-  const event = (provider, prompt, options = {}) => {
-    const sid = provider === 'codex' ? codexSession : claudeSession;
+  const invocation = (provider, prompt, options = {}) => {
+    const sid = options.session ?? (provider === 'codex' ? codexSession : claudeSession);
     const input = JSON.stringify({
       hook_event_name: 'UserPromptSubmit',
       cwd: options.cwd ?? project,
@@ -31,12 +35,40 @@ function setup(t) {
       session_id: sid,
       transcript_path: options.transcript ?? null,
     });
-    const output = execFileSync(python, [script, provider, options.repo ?? project], {
+    const args = [script, provider, options.repo ?? project];
+    const settings = {
       encoding: 'utf8', input, env: { ...process.env, ROOT_LEVEL_CONTEXT_CONTINUITY_DIR: join(base, 'state') },
-    });
-    return output ? JSON.parse(output).hookSpecificOutput.additionalContext : '';
+    };
+    return { args, settings };
   };
-  return { base, project, unrelated, event };
+  const context = (output) => output ? JSON.parse(output).hookSpecificOutput?.additionalContext ?? '' : '';
+  const rawEvent = (...params) => {
+    const { args, settings } = invocation(...params);
+    const output = execFileSync(python, args, settings);
+    return output ? JSON.parse(output) : {};
+  };
+  const event = (...params) => {
+    const { args, settings } = invocation(...params);
+    return context(execFileSync(python, args, settings));
+  };
+  const asyncEvent = (...params) => {
+    const { args, settings } = invocation(...params);
+    return new Promise((resolve, reject) => {
+      const child = spawn(python, args, { env: settings.env, stdio: ['pipe', 'pipe', 'ignore'] });
+      let output = '';
+      child.stdout.setEncoding('utf8').on('data', (chunk) => { output += chunk; });
+      child.on('error', reject);
+      child.on('close', (code) => {
+        if (code !== 0) reject(new Error(`Hook exited with status ${code}.`));
+        else {
+          try { resolve(context(output)); }
+          catch (error) { reject(error); }
+        }
+      });
+      child.stdin.end(settings.input);
+    });
+  };
+  return { base, project, unrelated, event, asyncEvent, rawEvent };
 }
 
 test('bare continue recovers a rejected prompt and stays in the selected checkout', { skip: !pythonAvailable }, (t) => {
@@ -65,4 +97,84 @@ test('adapter handoff includes recent answers and omits tool output', { skip: !v
   assert.match(context, /violet-716/);
   assert.doesNotMatch(context, /secret-synthetic-tool-output/);
   assert.ok(Buffer.byteLength(context) <= 4096);
+});
+
+test('the device hook scopes by checkout and de-duplicates a concurrent project hook', { skip: !pythonAvailable }, async (t) => {
+  const { base, project, unrelated, event, asyncEvent } = setup(t);
+  const device = { repo: '--current-checkout' };
+  const subdir = join(project, 'subdir');
+  mkdirSync(subdir);
+  assert.equal(event('codex', 'Release marker mountain-571.', device), '');
+  assert.equal(event('codex', 'Release marker river-813.', { ...device, cwd: unrelated }), '');
+  assert.equal(event('claude', 'continue', { ...device, cwd: base }), '');
+
+  const results = await Promise.all([
+    asyncEvent('claude', 'continue', { ...device, cwd: subdir }),
+    asyncEvent('claude', 'continue', { cwd: subdir }),
+  ]);
+  assert.equal(results.filter(Boolean).length, 1);
+  assert.match(results.join(''), /mountain-571/);
+  assert.doesNotMatch(results.join(''), /river-813/);
+  assert.match(event('claude', 'continue', { ...device, cwd: unrelated }), /river-813/);
+});
+
+test('two active tasks require a choice and an existing session stays bound to its task', { skip: !pythonAvailable }, (t) => {
+  const { rawEvent, event } = setup(t);
+  event('codex', 'Investigate the purple task.');
+  event('codex', 'Investigate the orange task.', { session: secondSession });
+  const choice = rawEvent('claude', 'continue');
+  assert.equal(choice.decision, 'block');
+  assert.match(choice.reason, /62c32888.*purple/);
+  assert.match(choice.reason, /dab3a1d9.*orange/);
+  assert.equal(choice.hookSpecificOutput, undefined);
+  assert.match(event('claude', 'continue task 62c32888'), /purple/);
+  event('codex', 'A new orange update.', { session: secondSession });
+  assert.equal(event('claude', 'continue'), '');
+  const attempt = rawEvent('claude', 'continue task dab3a1d9');
+  assert.equal(attempt.decision, 'block');
+  assert.match(attempt.reason, /fresh chat/);
+});
+
+test('a real failed test and dirty file survive beyond 48 hours and transcript deletion', { skip: !voyagerAvailable }, (t) => {
+  const { base, project, event } = setup(t);
+  const git = (...argv) => execFileSync('git', ['-C', project, ...argv]);
+  const modulePath = join(project, 'flags.mjs');
+  const testFile = join(project, 'flags.test.mjs');
+  const goal = 'Deduplicate flags case-insensitively while preserving first spelling.';
+  writeFileSync(modulePath, 'export const flags = (values) => [...new Set(values)];\n');
+  writeFileSync(testFile, [
+    "import assert from 'node:assert/strict';",
+    "import { flags } from './flags.mjs';",
+    "assert.deepEqual(flags(['Beta', 'beta']), ['Beta']);",
+  ].join('\n'));
+  git('add', 'flags.mjs', 'flags.test.mjs');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'Flag test fixture');
+  writeFileSync(modulePath, 'export const flags = (values) => [...new Set(values.map(x => x.toLowerCase()))];\n');
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  const testResult = spawnSync(process.execPath, ['--test', 'flags.test.mjs'], { cwd: project, encoding: 'utf8', env });
+  assert.equal(testResult.status, 1);
+
+  const transcript = join(base, `rollout-${codexSession}.jsonl`);
+  const lines = [
+    { type: 'session_meta', payload: { id: codexSession, cwd: project, source: 'cli' } },
+    { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: goal }] } },
+    { type: 'response_item', payload: { type: 'function_call', name: 'exec_command', call_id: 'test1', arguments: JSON.stringify({ cmd: 'node --test flags.test.mjs' }) } },
+    { type: 'response_item', payload: { type: 'function_call_output', call_id: 'test1', output: `Exit code: 1\nOutput:\n${testResult.stdout}\napi_key=synthetic-private\n` } },
+  ];
+  writeFileSync(transcript, lines.map((entry) => JSON.stringify(entry)).join('\n') + '\n');
+  event('codex', goal, { transcript });
+  const state = join(base, 'state', readdirSync(join(base, 'state'))[0]);
+  const source = join(state, readdirSync(state).find((file) => file.startsWith('codex-')));
+  const saved = JSON.parse(readFileSync(source, 'utf8'));
+  writeFileSync(source, JSON.stringify({ ...saved, updated: Date.now() / 1000 - 90 * 86_400 }));
+  const handoff = event('claude', 'continue');
+  assert.match(handoff, /first spelling/);
+  assert.match(handoff, /flags\.mjs/);
+  assert.match(handoff, /Recorded test outcome:.*node --test flags\.test\.mjs.*"exit": 1/);
+  assert.doesNotMatch(handoff, /synthetic-private/);
+  assert.ok(Buffer.byteLength(handoff) <= 4096);
+
+  rmSync(transcript);
+  assert.match(event('codex', 'continue'), /Recorded test outcome:.*"exit": 1/);
 });
