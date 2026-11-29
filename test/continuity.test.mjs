@@ -412,14 +412,22 @@ test('a Stop hook checkpoints completed work before the first transfer', { skip:
   event('codex', 'Implement the export.', { transcript });
   writeFileSync(transcript, entries.map((entry) => JSON.stringify(entry)).join('\n') + '\n');
   assert.equal(event('codex', undefined, {
-    hook: 'Stop', transcript, final: 'Decision: keep the original timestamps.\napi_key=synthetic-credential-line',
+    hook: 'Stop', transcript, final: [
+      'Decision: keep the original timestamps.',
+      'Fixture DSN postgres://guest:synthetic-dsn-value@fixture.invalid/test.',
+      'api_key=synthetic-credential-line',
+    ].join('\n'),
   }), '');
+  const state = join(base, 'state', readdirSync(join(base, 'state'))[0]);
+  const source = join(state, readdirSync(state).find((file) => file.startsWith('codex-')));
+  assert.doesNotMatch(readFileSync(source, 'utf8'), /synthetic-credential-line|synthetic-dsn-value/);
   rmSync(transcript);
   const handoff = event('claude', 'continue');
   assert.match(handoff, /original timestamps/);
   assert.match(handoff, /Recorded test outcome:.*npm test.*timestamp was replaced/);
   assert.match(handoff, /Tool state is unknown/);
-  assert.doesNotMatch(handoff, /synthetic-credential-line/);
+  assert.match(handoff, /postgres:\/\/\[redacted\]@fixture\.invalid/);
+  assert.doesNotMatch(handoff, /synthetic-credential-line|synthetic-dsn-value/);
 });
 
 test('a late terminal tool result clears only its own unfinished request', { skip: !voyagerAvailable }, (t) => {
