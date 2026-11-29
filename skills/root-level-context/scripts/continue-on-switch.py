@@ -80,7 +80,13 @@ def branch_name(project: Path) -> str:
     try:
         return git(project, "symbolic-ref", "--quiet", "HEAD")
     except subprocess.CalledProcessError:
-        return "detached"
+        pass
+    # A rebase detaches HEAD but still belongs to the branch being rebased.
+    for name in ("rebase-merge/head-name", "rebase-apply/head-name"):
+        head = project / git(project, "rev-parse", "--git-path", name)
+        if head.is_file():
+            return head.read_text(encoding="utf-8").strip()
+    return "detached:" + git(project, "rev-parse", "HEAD")
 
 
 def project_state(project: Path) -> Path:
@@ -173,10 +179,8 @@ def prior_evidence(
                         elif event["kind"] == "assistant":
                             messages.append({"role": "assistant", "text": text})
     # A rejected request may never have reached its native transcript.
-    if prior.prompt and not any(
-        event["role"] == "user" and event["text"].startswith(prior.prompt)
-        for event in messages[-5:]
-    ):
+    last_user = next((m["text"] for m in reversed(messages) if m["role"] == "user"), "")
+    if prior.prompt and not last_user.startswith(prior.prompt):
         pending: Message = {"role": "user", "text": prior.prompt}
         if prior.inherited:
             messages.insert(0, pending)
@@ -198,6 +202,9 @@ def context(provider: Provider, prior: Session, project: Path) -> tuple[str, str
         "verify the existing failing check and preserve unrelated work.\n"
         + "Current Git checkout: " + git_summary + "\n"
     )
+    if not read_native:
+        prefix += ("Tool state is unknown because no native transcript was read. Check the actual "
+                   "process, files, or service state before retrying any tool.\n")
     room = MAX_CONTEXT_BYTES - len(prefix.encode("utf-8"))
     if prior.snapshot and not read_native:
         body = prior.snapshot
@@ -212,7 +219,9 @@ def context(provider: Provider, prior: Session, project: Path) -> tuple[str, str
             "Tool effects need verification. A recorded request could be running or have made partial changes. "
             "Check the actual process, files, or service state before retrying; never replay blindly.\n"
         )
-        for call in open_calls:
+        if len(open_calls) > 3:
+            header += f"{len(open_calls) - 3} earlier tool requests are also unconfirmed.\n"
+        for call in open_calls[-3:]:
             header += "Tool request to check: " + json.dumps(call, ensure_ascii=False) + "\n"
     for outcome in outcomes:
         line = "Recorded test outcome: " + json.dumps(outcome, ensure_ascii=False) + "\n"
@@ -346,8 +355,12 @@ def handoff(
             snapshot=own.snapshot if own else "",
         ))
         return None
+    # A chat bound to a task on another branch must not adopt this branch's task.
+    bound = own or next(
+        (r for p in state.glob(f"{provider}-{session_id}-*.json") if (r := load(p))), None,
+    )
     other, notice = select(
-        checkout_sessions(state, branch), provider, own,
+        checkout_sessions(state, branch), provider, bound,
         explicit[1].lower() if explicit else None, now,
     )
     if not other:

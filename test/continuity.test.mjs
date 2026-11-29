@@ -76,7 +76,9 @@ test('bare continue recovers a rejected prompt and stays in the selected checkou
   assert.equal(event('codex', 'Release marker sage-429.'), '');
   assert.equal(event('claude', 'continue', { cwd: unrelated, repo: unrelated }), '');
   assert.equal(event('claude', 'continue', { cwd: unrelated }), '');
-  assert.match(event('claude', 'Continue.'), /sage-429/);
+  const handoff = event('claude', 'Continue.');
+  assert.match(handoff, /sage-429/);
+  assert.match(handoff, /Tool state is unknown/);
   assert.equal(event('claude', 'continue'), '');
   assert.equal(event('claude', 'Separate request about release marker fern-372.'), '');
   assert.match(event('codex', 'continue with this'), /fern-372/);
@@ -97,6 +99,22 @@ test('adapter handoff includes recent answers and omits tool output', { skip: !v
   assert.match(context, /violet-716/);
   assert.doesNotMatch(context, /secret-synthetic-tool-output/);
   assert.ok(Buffer.byteLength(context) <= 4096);
+});
+
+test('an answered request is not replayed as pending after a long reply', { skip: !voyagerAvailable }, (t) => {
+  const { base, project, event } = setup(t);
+  const transcript = join(base, `rollout-${codexSession}.jsonl`);
+  const say = (role, text) => ({ type: 'response_item', payload: { type: 'message', role, content: [{ type: role === 'user' ? 'input_text' : 'output_text', text }] } });
+  const lines = [
+    { type: 'session_meta', payload: { id: codexSession, cwd: project, source: 'cli' } },
+    { ...say('user', 'Ship marker amber-204.'), metadata: { user_input_order: 1 } },
+    ...[1, 2, 3, 4, 5].map((n) => say('assistant', `Progress step ${n}.`)),
+    say('assistant', 'Done: amber-204 shipped.'),
+  ];
+  writeFileSync(transcript, lines.map((entry) => JSON.stringify(entry)).join('\n') + '\n');
+  event('codex', 'Ship marker amber-204.', { transcript });
+  const last = event('claude', 'continue').trimEnd().split('\n').at(-1);
+  assert.match(last, /"role": "assistant".*amber-204 shipped/);
 });
 
 test('the device hook scopes by checkout and de-duplicates a concurrent project hook', { skip: !pythonAvailable }, async (t) => {
@@ -133,6 +151,42 @@ test('two active tasks require a choice and an existing session stays bound to i
   const attempt = rawEvent('claude', 'continue task dab3a1d9');
   assert.equal(attempt.decision, 'block');
   assert.match(attempt.reason, /fresh chat/);
+});
+
+test('a chat bound on one branch does not adopt another branch task after a switch', { skip: !pythonAvailable }, (t) => {
+  const { project, rawEvent, event } = setup(t);
+  event('codex', 'Investigate the purple task.');
+  assert.match(event('claude', 'continue'), /purple/);
+  execFileSync('git', ['-C', project, 'symbolic-ref', 'HEAD', 'refs/heads/other-task']);
+  event('codex', 'Investigate the orange task.', { session: secondSession });
+  assert.equal(event('claude', 'continue'), '');
+  const attempt = rawEvent('claude', 'continue task dab3a1d9');
+  assert.equal(attempt.decision, 'block');
+  assert.match(attempt.reason, /fresh chat/);
+});
+
+test('detached checkouts are scoped by commit and a rebase keeps its branch', { skip: !pythonAvailable }, (t) => {
+  const { project, event } = setup(t);
+  const git = (...argv) => execFileSync('git', ['-C', project, ...argv], { encoding: 'utf8' }).trim();
+  const commit = (message) => git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test',
+    'commit', '-q', '--allow-empty', '-m', message);
+  commit('first');
+  commit('second');
+  const branch = git('symbolic-ref', '--short', 'HEAD');
+  git('checkout', '-q', '--detach', 'HEAD~1');
+  event('codex', 'Inspect the first commit marker cedar-118.');
+  git('checkout', '-q', '--detach', branch);
+  assert.equal(event('claude', 'continue'), '');
+  git('checkout', '-q', '--detach', 'HEAD~1');
+  assert.match(event('claude', 'continue'), /cedar-118/);
+
+  git('checkout', '-q', branch);
+  event('codex', 'Rebase marker birch-907.', { session: secondSession });
+  git('checkout', '-q', '--detach', 'HEAD~1');
+  const rebase = join(project, '.git', 'rebase-merge');
+  mkdirSync(rebase);
+  writeFileSync(join(rebase, 'head-name'), `refs/heads/${branch}\n`);
+  assert.match(event('claude', 'continue', { session: claudeSession.replace('a4ee', 'b4ee') }), /birch-907/);
 });
 
 test('a real failed test and dirty file survive beyond 48 hours and transcript deletion', { skip: !voyagerAvailable }, (t) => {
@@ -205,7 +259,22 @@ test('quota interruption hands over dirty files and unconfirmed tool requests wi
   assert.match(handoff, /Tool request to check:.*apply_patch.*unconfirmed/);
   assert.match(handoff, /Tool request to check:.*node --test flags\.test\.mjs/);
   assert.match(handoff, /Tool request to check:.*external_service.*quota error/);
-  assert.doesNotMatch(handoff, /very private raw argument|finished_tool/);
+  assert.doesNotMatch(handoff, /very private raw argument|finished_tool|Tool state is unknown/);
+});
+
+test('unconfirmed tool requests beyond the shown three are counted', { skip: !voyagerAvailable }, (t) => {
+  const { base, project, event } = setup(t);
+  const transcript = join(base, `rollout-${codexSession}.jsonl`);
+  const lines = [
+    { type: 'session_meta', payload: { id: codexSession, cwd: project, source: 'cli' } },
+    ...[1, 2, 3, 4, 5].map((n) => ({ type: 'response_item', payload: { type: 'function_call', name: `tool_${n}`, call_id: `open${n}`, arguments: '{}' } })),
+  ];
+  writeFileSync(transcript, lines.map((entry) => JSON.stringify(entry)).join('\n') + '\n');
+  event('codex', 'Run the five tools.', { transcript });
+  const handoff = event('claude', 'continue');
+  assert.match(handoff, /2 earlier tool requests are also unconfirmed/);
+  assert.match(handoff, /tool_5/);
+  assert.doesNotMatch(handoff, /tool_1/);
 });
 
 test('legacy state and a reused native transcript cannot cross Git branches', { skip: !voyagerAvailable }, (t) => {
@@ -229,5 +298,6 @@ test('legacy state and a reused native transcript cannot cross Git branches', { 
   event('codex', 'Current branch work', { transcript });
   const handoff = event('claude', 'continue');
   assert.match(handoff, /Current branch work/);
+  assert.match(handoff, /Tool state is unknown/);
   assert.doesNotMatch(handoff, /Original branch work|prior branch transcript only|legacy branchless topic/);
 });
