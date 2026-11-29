@@ -27,8 +27,10 @@ CONTINUE = re.compile(
     r"pick\s+up\s+where\s+we\s+left\s+off)[.!?]*", re.I,
 )
 RECENT_SECONDS = 48 * 60 * 60
-TASK_SELECTION = re.compile(r"(?:please\s+)?continue task ([a-f0-9-]{8,36})[.!?]*", re.I)
+TASK_SELECTION = re.compile(r"(?:please\s+)?continue task (.{1,160}?)[.!?]*", re.I)
+TASK_ID_QUERY = re.compile(r"[a-f0-9-]{8,36}", re.I)
 TASK_LIST = re.compile(r"(?:list|show) handoff tasks[.!?]*", re.I)
+STATUS = re.compile(r"(?:handoff status|check handoff setup)[.!?]*", re.I)
 MAX_TRANSCRIPT_BYTES = 20 * 1024 * 1024
 MAX_CONTEXT_BYTES = 4_096
 PROVIDER_NOTICE = re.compile(r"^<(?:task-notification|system-reminder|local-command-(?:stdout|stderr))>")
@@ -176,7 +178,7 @@ def prior_evidence(
                     if not content:
                         continue
                     if event["kind"] == "user" and event["origin"] == "human":
-                        if not any(pattern.fullmatch(content) for pattern in (CONTINUE, TASK_SELECTION, TASK_LIST)):
+                        if not any(pattern.fullmatch(content) for pattern in (CONTINUE, TASK_SELECTION, TASK_LIST, STATUS)):
                             messages.append({"role": "user", "text": content})
                     elif event["kind"] == "assistant":
                         messages.append({"role": "assistant", "text": content})
@@ -287,34 +289,49 @@ def latest_tasks(records: list[tuple[Provider, Session]]) -> dict[str, tuple[Pro
     return latest
 
 
+def task_title(item: Session) -> str:
+    title = " ".join((item.goal or item.prompt).split()).rstrip(".!?").strip()
+    return short(title, 100) if title and not PRIVATE.search(title) else "Task"
+
+
 def task_labels(records: list[Session]) -> str:
-    labels = []
-    for item in sorted(records, key=lambda s: s.updated, reverse=True)[:12]:
-        title = " ".join((item.goal or item.prompt).split())
-        label = short(title, 100) if title and not PRIVATE.search(title) else "Task"
-        labels.append(f"{item.task[:8]}  {label}")
-    return "\n".join(labels)
+    return "\n".join(
+        f"{item.task[:8]}  {task_title(item)}"
+        for item in sorted(records, key=lambda s: s.updated, reverse=True)[:12]
+    )
 
 
 def select(
     records: list[tuple[Provider, Session]], provider: Provider, own: Session | None,
     requested: str | None, now: float,
 ) -> tuple[Session | None, str]:
-    if requested and own and not own.task.startswith(requested):
+    query = " ".join(requested.casefold().split()) if requested else ""
+    by_id = bool(TASK_ID_QUERY.fullmatch(query))
+
+    def matches(item: Session) -> bool:
+        return item.task.startswith(query) if by_id else query in task_title(item).casefold()
+
+    if query and own and not matches(own):
         return None, "Open a fresh chat before continuing a different task in this checkout."
     candidates = [
         item for client, item in latest_tasks(records).values()
         if client != provider and (not own or item.task == own.task)
-        and (not requested or item.task.startswith(requested))
+        and matches(item)
     ]
-    if not requested and not own and len(candidates) > 1:
+    if query and not by_id:
+        exact = [item for item in candidates if query == task_title(item).casefold()]
+        candidates = exact or candidates
+    if not query and not own and len(candidates) > 1:
         recent = [item for item in candidates if 0 <= now - item.updated <= RECENT_SECONDS]
         candidates = recent or candidates
     if len(candidates) == 1:
         return candidates[0], ""
     if candidates:
-        return None, "Several tasks fit this checkout. In a fresh chat, use continue task <id>.\n" + task_labels(candidates)
-    return None, "No transferable task matches that ID in this checkout." if requested else ""
+        return None, (
+            "Several tasks fit this checkout. In a fresh chat, type continue task followed by a title below. "
+            "If titles overlap, use the displayed ID.\n" + task_labels(candidates)
+        )
+    return None, "No transferable task matches that title or ID in this checkout." if query else ""
 
 
 def handle(provider: Provider, configured_project: Path | None, event: HookEvent) -> HookOutput | None:
@@ -369,6 +386,16 @@ def handoff(
         return None
     other_provider: Provider = "claude" if provider == "codex" else "codex"
     now = time.time()
+    if STATUS.fullmatch(prompt.strip()):
+        records = checkout_sessions(state, branch)
+        tasks = latest_tasks(records)
+        available = sum(client == other_provider for client, _ in tasks.values())
+        saved = len({item.task for _, item in records if item.checkpoint or item.snapshot})
+        return {"systemMessage": (
+            f"The {provider} handoff hook is running in {project} on {branch}.\n"
+            f"Recorded tasks here: {len(tasks)}. From the other client: {available}. With saved evidence: {saved}.\n"
+            "Open the same checkout and branch in both clients. Type list handoff tasks to see the tasks here."
+        )}
     if TASK_LIST.fullmatch(prompt.strip()):
         records = [item for _, item in latest_tasks(checkout_sessions(state, branch)).values()]
         return {"systemMessage": ("Known tasks in this checkout:\n" + task_labels(records))
@@ -391,7 +418,7 @@ def handoff(
     records = checkout_sessions(state, branch)
     other, notice = select(
         records, provider, bound,
-        explicit[1].lower() if explicit else None, now,
+        explicit[1] if explicit else None, now,
     )
     if not other:
         return {"systemMessage": notice} if notice else None
@@ -438,7 +465,11 @@ def main() -> None:
         project = None if scope == "--current-checkout" else Path(scope).resolve(strict=True)
         result = handle(cast(Provider, provider_arg), project, event)
         if result:
-            output = {"decision": "block", "reason": result["systemMessage"]} if "systemMessage" in result else {
+            output = {
+                "decision": "block",
+                "reason": result["systemMessage"],
+                "systemMessage": result["systemMessage"],
+            } if "systemMessage" in result else {
                 "hookSpecificOutput": {
                     "hookEventName": "UserPromptSubmit",
                     "additionalContext": result["additionalContext"],

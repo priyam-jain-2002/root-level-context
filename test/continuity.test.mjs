@@ -139,7 +139,7 @@ test('the device hook scopes by checkout and de-duplicates a concurrent project 
 });
 
 test('the skill installer adds the completion hook once and preserves existing settings', { skip: !voyagerAvailable }, (t) => {
-  const { base } = setup(t);
+  const { base, project } = setup(t);
   const codex = join(base, 'codex-settings');
   const claude = join(base, 'claude-settings');
   mkdirSync(codex);
@@ -148,12 +148,20 @@ test('the skill installer adds the completion hook once and preserves existing s
   writeFileSync(join(codex, 'hooks.json'), JSON.stringify({ hooks: { Stop: [{ hooks: [alternate] }] } }));
   writeFileSync(join(claude, 'settings.json'), JSON.stringify({ model: 'fixture-model' }));
   const env = { ...process.env, CODEX_HOME: codex, CLAUDE_CONFIG_DIR: claude };
+  const status = () => spawnSync(process.execPath, [installer, '--status', project], { env, encoding: 'utf8' });
+  assert.equal(status().status, 1);
+  assert.match(status().stdout, /missing runnable UserPromptSubmit and Stop/);
   const entryPoint = spawnSync(python, ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8' }).stdout.trim();
   for (let attempt = 0; attempt < 2; attempt++) {
     execFileSync(process.execPath, [installer, '--all-checkouts', entryPoint], { env });
   }
   const codexSettings = JSON.parse(readFileSync(join(codex, 'hooks.json'), 'utf8'));
   const claudeSettings = JSON.parse(readFileSync(join(claude, 'settings.json'), 'utf8'));
+  const configured = status();
+  assert.equal(configured.status, 0);
+  assert.match(configured.stdout, /codex: both hooks are configured/);
+  assert.match(configured.stdout, /claude: both hooks are configured/);
+  assert.deepEqual(JSON.parse(readFileSync(join(codex, 'hooks.json'), 'utf8')), codexSettings);
   assert.equal(claudeSettings.model, 'fixture-model');
   assert.deepEqual(codexSettings.hooks.Stop[0].hooks, [alternate]);
   for (const settings of [codexSettings, claudeSettings]) {
@@ -164,6 +172,25 @@ test('the skill installer adds the completion hook once and preserves existing s
       assert.match(managed[0].command, /--current-checkout/);
     }
   }
+});
+
+test('title selection disambiguates without an ID and status counts stay in the checkout', { skip: !pythonAvailable }, (t) => {
+  const { project, unrelated, event, rawEvent } = setup(t);
+  event('codex', 'Release export timestamps.');
+  event('codex', 'Release export ordering.', { session: secondSession });
+  event('codex', 'Unrelated sensitive task title.', { cwd: unrelated, repo: unrelated });
+  const status = rawEvent('claude', 'handoff status');
+  assert.equal(status.decision, 'block');
+  assert.match(status.reason, /Recorded tasks here: 2.*From the other client: 2/);
+  assert.doesNotMatch(status.reason, /Unrelated sensitive task title/);
+  const ambiguous = rawEvent('claude', 'continue task Release export');
+  assert.equal(ambiguous.decision, 'block');
+  assert.match(ambiguous.reason, /Release export timestamps/);
+  assert.match(ambiguous.reason, /Release export ordering/);
+  assert.match(event('claude', 'continue task release EXPORT timestamps.'), /62c32888/);
+  assert.match(rawEvent('claude', 'continue task Release export ordering').reason, /fresh chat/);
+  execFileSync('git', ['-C', project, 'symbolic-ref', 'HEAD', 'refs/heads/unrelated']);
+  assert.match(rawEvent('claude', 'check handoff setup').reason, /Recorded tasks here: 0/);
 });
 
 test('two active tasks require a choice and an existing session stays bound to its task', { skip: !pythonAvailable }, (t) => {
