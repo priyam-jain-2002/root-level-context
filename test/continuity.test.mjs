@@ -270,6 +270,57 @@ test('a slow first Git call is tolerated, and a stalled one is reported', { skip
   assert.match(stalled.reason, /No handoff .* \(Git did not respond in time\)/);
 });
 
+test('a takeover that only produced a provider error can be retried', { skip: !voyagerAvailable }, (t) => {
+  const { base, project, event, rawEvent } = setup(t);
+  const transcript = (sid, reply, apiError) => {
+    const path = join(base, `${sid}.jsonl`);
+    const common = { sessionId: sid, cwd: project, isSidechain: false, userType: 'external', version: '2.1.92' };
+    const lines = [
+      { ...common, type: 'user', uuid: `${sid}-u`, parentUuid: null, timestamp: new Date().toISOString(), message: { role: 'user', content: 'continue' } },
+      { ...common, type: 'assistant', uuid: `${sid}-a`, parentUuid: `${sid}-u`, timestamp: new Date().toISOString(),
+        ...(apiError ? { isApiErrorMessage: true, error: 'authentication_failed' } : {}),
+        message: { id: `msg-${sid}`, type: 'message', role: 'assistant', model: 'synthetic', content: [{ type: 'text', text: reply }] } },
+    ];
+    writeFileSync(path, lines.map((entry) => JSON.stringify(entry)).join('\n') + '\n');
+    return path;
+  };
+  event('codex', 'Investigate the purple task.');
+  const failed = transcript(claudeSession, 'Not logged in · Please run /login', true);
+  assert.match(event('claude', 'continue', { transcript: failed }), /purple/);
+  // A duplicate hook for the same prompt must not hand over twice.
+  assert.equal(event('claude', 'continue', { transcript: failed }), '');
+  // A retry is a new prompt, which the client records before running hooks.
+  appendFileSync(failed, JSON.stringify({ type: 'user', sessionId: claudeSession, cwd: project, uuid: 'retry', message: { role: 'user', content: 'continue' } }) + '\n');
+  assert.match(event('claude', 'continue', { transcript: failed }), /purple/);
+  // The retry fails at sign-in too, so another chat may take the task.
+  appendFileSync(failed, readFileSync(failed, 'utf8').split('\n')[1] + '\n');
+
+  const second = claudeSession.replace('a4ee', 'c4ee');
+  const working = transcript(second, 'Looking at the purple task now.', false);
+  const [request, reply] = readFileSync(working, 'utf8').trim().split('\n');
+  writeFileSync(working, request + '\n');
+  assert.match(event('claude', 'continue', { session: second, transcript: working }), /purple/);
+  // That receiving model then answers for real, which settles the takeover.
+  appendFileSync(working, reply + '\n');
+  const third = rawEvent('claude', 'continue', { session: claudeSession.replace('a4ee', 'd4ee') });
+  assert.match(third.reason, /No handoff from the other client was loaded/);
+});
+
+test('a Codex takeover that stopped at a usage limit can be retried', { skip: !voyagerAvailable }, (t) => {
+  const { base, project, event } = setup(t);
+  event('claude', 'Investigate the teal task.');
+  const rollout = join(base, `rollout-${codexSession}.jsonl`);
+  writeFileSync(rollout, [
+    { type: 'session_meta', payload: { id: codexSession, cwd: project, source: 'cli' } },
+    { type: 'response_item', metadata: { user_input_order: 1 }, payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'continue' }] } },
+    { type: 'event_msg', payload: { type: 'error', message: "You've hit your usage limit." } },
+  ].map((entry) => JSON.stringify(entry)).join('\n') + '\n');
+  assert.match(event('codex', 'continue', { transcript: rollout }), /teal/);
+  assert.equal(event('codex', 'continue', { transcript: rollout }), '');
+  appendFileSync(rollout, JSON.stringify({ type: 'response_item', metadata: { user_input_order: 2 }, payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'continue' }] } }) + '\n');
+  assert.match(event('codex', 'continue', { transcript: rollout }), /teal/);
+});
+
 test('the device hook scopes by checkout and de-duplicates a concurrent project hook', { skip: !pythonAvailable }, async (t) => {
   const { base, project, unrelated, event, asyncEvent } = setup(t);
   const device = { repo: '--current-checkout' };

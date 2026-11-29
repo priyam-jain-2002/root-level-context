@@ -66,6 +66,8 @@ class Session:
     goal: str = ""
     snapshot: str = ""
     checkpoint: Checkpoint | None = None
+    # Size of this session's transcript when it took over a task; -1 when unknown.
+    takeover_size: int = -1
 
     @property
     def task(self) -> str:
@@ -324,6 +326,43 @@ def transcript_is_branch_scoped(state: Path, provider: Provider, prior: Session)
     return not legacy or legacy.session_id != prior.session_id
 
 
+def transcript_size(transcript: str | None) -> int:
+    try:
+        return Path(transcript).stat().st_size if transcript else -1
+    except OSError:
+        return -1
+
+
+def takeover_unconfirmed(provider: Provider, record: Session) -> bool:
+    """True when a recorded takeover's session has produced nothing but provider errors.
+
+    A takeover is saved before the receiving model runs. If that request then fails
+    (sign-in, quota, network), the record must not hide the task from a retry.
+    Duplicate hooks for one prompt run before the client writes anything more, so an
+    unchanged transcript means the takeover is still in progress and keeps the task.
+    """
+    if not record.inherited or not record.transcript:
+        return False
+    path = Path(record.transcript)
+    if not path.name.endswith(f"{record.session_id}.jsonl") or path.is_symlink() or not path.is_file():
+        return False
+    size = path.stat().st_size
+    if size == record.takeover_size or size > MAX_TRANSCRIPT_BYTES:
+        return False
+    try:
+        from voyager.adapters.claude import ClaudeAdapter
+        from voyager.adapters.codex import CodexAdapter
+
+        events = (CodexAdapter() if provider == "codex" else ClaudeAdapter()).parse(path)["events"]
+    except (ImportError, OSError, ValueError, TypeError, KeyError):
+        return False
+    return not any(
+        event["kind"] == "assistant" and isinstance(event.get("content"), str) and event["content"].strip()
+        and not (event.get("raw_event") if isinstance(event.get("raw_event"), dict) else {}).get("isApiErrorMessage")
+        for event in events
+    )
+
+
 def latest_tasks(records: list[tuple[Provider, Session]]) -> dict[str, tuple[Provider, Session]]:
     latest: dict[str, tuple[Provider, Session]] = {}
     for client, record in records:
@@ -357,8 +396,10 @@ def select(
 
     if query and own and not matches(own):
         return None, "Open a fresh chat before continuing a different task in this checkout."
+    settled = [(client, item) for client, item in records
+               if client != provider or not takeover_unconfirmed(provider, item)]
     candidates = [
-        item for client, item in latest_tasks(records).values()
+        item for client, item in latest_tasks(settled).values()
         if client != provider and (not own or item.task == own.task)
         and matches(item)
     ]
@@ -513,7 +554,7 @@ def handoff(
     save(own_path, Session(
         session_id, transcript, other.prompt, now, True, other.task, branch,
         other.goal or other.prompt, other.snapshot,
-        checkpoint=own.checkpoint if own else None,
+        checkpoint=own.checkpoint if own else None, takeover_size=transcript_size(transcript),
     ))
     return {"additionalContext": result}
 
