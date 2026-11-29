@@ -207,3 +207,27 @@ test('quota interruption hands over dirty files and unconfirmed tool requests wi
   assert.match(handoff, /Tool request to check:.*external_service.*quota error/);
   assert.doesNotMatch(handoff, /very private raw argument|finished_tool/);
 });
+
+test('legacy state and a reused native transcript cannot cross Git branches', { skip: !voyagerAvailable }, (t) => {
+  const { base, project, event, rawEvent } = setup(t);
+  rawEvent('claude', 'list handoff tasks');
+  const state = join(base, 'state', readdirSync(join(base, 'state'))[0]);
+  writeFileSync(join(state, 'codex.json'), JSON.stringify({
+    session_id: secondSession, updated: Date.now() / 1000, prompt: 'legacy branchless topic',
+    transcript: null,
+  }));
+  assert.equal(event('claude', 'continue'), '');
+
+  const transcript = join(base, `rollout-${codexSession}.jsonl`);
+  const lines = [
+    { type: 'session_meta', payload: { id: codexSession, cwd: project, source: 'cli' } },
+    { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'prior branch transcript only' }] } },
+  ];
+  writeFileSync(transcript, lines.map((line) => JSON.stringify(line)).join('\n') + '\n');
+  event('codex', 'Original branch work', { transcript });
+  execFileSync('git', ['-C', project, 'symbolic-ref', 'HEAD', 'refs/heads/other-task']);
+  event('codex', 'Current branch work', { transcript });
+  const handoff = event('claude', 'continue');
+  assert.match(handoff, /Current branch work/);
+  assert.doesNotMatch(handoff, /Original branch work|prior branch transcript only|legacy branchless topic/);
+});

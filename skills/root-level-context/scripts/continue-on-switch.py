@@ -237,11 +237,22 @@ def context(provider: Provider, prior: Session, project: Path) -> tuple[str, str
 def checkout_sessions(state: Path, branch: str) -> list[tuple[Provider, Session]]:
     records: list[tuple[Provider, Session]] = []
     for provider in ("codex", "claude"):
-        for path in (*state.glob(f"{provider}-*.json"), state / f"{provider}.json"):
+        for path in state.glob(f"{provider}-*.json"):
             record = load(path)
-            if record and record.branch in ("", branch):
+            if record and record.branch == branch:
                 records.append((cast(Provider, provider), record))
     return records
+
+
+def transcript_is_branch_scoped(state: Path, provider: Provider, prior: Session) -> bool:
+    # One native transcript can span a branch change. Keep confirmed task
+    # records, but avoid reading that shared transcript across branches.
+    for path in state.glob(f"{provider}-{prior.session_id}*.json"):
+        record = load(path)
+        if record and record.branch != prior.branch:
+            return False
+    legacy = load(state / f"{provider}.json")
+    return not legacy or legacy.session_id != prior.session_id
 
 
 def latest_tasks(records: list[tuple[Provider, Session]]) -> dict[str, tuple[Provider, Session]]:
@@ -315,7 +326,7 @@ def handoff(
     branch = branch_name(project)
     own_path = record_path(state, provider, session_id, branch)
     own = load(own_path) or load(state / f"{provider}-{session_id}.json")
-    if own and own.branch not in ("", branch):
+    if own and own.branch != branch:
         own = None
     other_provider: Provider = "claude" if provider == "codex" else "codex"
     now = time.time()
@@ -341,7 +352,8 @@ def handoff(
     )
     if not other:
         return {"systemMessage": notice} if notice else None
-    result, snapshot = context(other_provider, other, project)
+    source = other if transcript_is_branch_scoped(state, other_provider, other) else replace(other, transcript=None)
+    result, snapshot = context(other_provider, source, project)
     save(record_path(state, other_provider, other.session_id, branch),
          replace(other, snapshot=snapshot, branch=branch))
     save(own_path, Session(
