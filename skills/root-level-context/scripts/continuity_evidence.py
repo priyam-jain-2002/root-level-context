@@ -53,9 +53,10 @@ DURABLE_REQUEST = re.compile(
 )
 
 
-class RepositoryState(TypedDict):
+class RepositoryState(TypedDict, total=False):
     head: str
     changes: list[str]
+    omitted: int
 
 
 class TestOutcome(TypedDict, total=False):
@@ -114,10 +115,10 @@ def render_messages(messages: list[Message], budget: int, limit: int) -> str:
     return "".join(reversed(lines))
 
 
-def git(project: Path, *args: str) -> str:
+def git(project: Path, *args: str, timeout: float = 2) -> str:
     result = subprocess.run(
         ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(project), *args],
-        check=True, capture_output=True, text=True, timeout=2,
+        check=True, capture_output=True, text=True, timeout=timeout,
     )
     return result.stdout.rstrip("\n")
 
@@ -134,10 +135,12 @@ def repository_state(project: Path) -> RepositoryState:
     except subprocess.SubprocessError:
         # Never report an unreadable working tree as clean.
         changes = ["?? git status unavailable; inspect the working tree before editing"]
-    return {
-        "head": head,
-        "changes": [line[:160] for line in changes[:8] if not PRIVATE.search(line)],
-    }
+    shown = [line[:160] for line in changes[:8] if not PRIVATE.search(line)]
+    state: RepositoryState = {"head": head, "changes": shown}
+    if len(changes) > len(shown):
+        # Say the list is partial, so absent paths are not read as unchanged.
+        state["omitted"] = len(changes) - len(shown)
+    return state
 
 
 def redact(text: str) -> str:

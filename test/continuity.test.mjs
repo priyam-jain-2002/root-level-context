@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { test } from 'node:test';
@@ -185,6 +185,89 @@ test('credential values are masked before conversation text crosses providers', 
   const native = event('claude', 'continue task dab3a1d9', { session: claudeSession.replace('a4ee', 'c4ee') });
   assert.match(native, /yew-9/);
   assert.doesNotMatch(native, /AKIAIOSFODNN7EXAMPLE|eyJsynthetic1/);
+});
+
+test('a handoff states how old the selected task is', { skip: !pythonAvailable }, (t) => {
+  const { base, event } = setup(t);
+  event('codex', 'Old experiment marker moss-1.');
+  const state = join(base, 'state', readdirSync(join(base, 'state'))[0]);
+  const source = join(state, readdirSync(state).find((file) => file.startsWith('codex-')));
+  const saved = JSON.parse(readFileSync(source, 'utf8'));
+  writeFileSync(source, JSON.stringify({ ...saved, updated: Date.now() / 1000 - 30 * 86_400 - 60 }));
+  const handoff = event('claude', 'continue');
+  assert.match(handoff, /moss-1/);
+  assert.match(handoff, /Last recorded activity on codex: 30 days ago\. .*confirm the task/);
+  event('codex', 'Fresh marker reed-2.', { session: secondSession });
+  assert.match(event('claude', 'continue task dab3a1d9', { session: claudeSession.replace('a4ee', 'c4ee') }), /Last recorded activity on codex: 0 minutes ago/);
+});
+
+test('an unknown task ID reaches the model as a possible saved checkpoint', { skip: !pythonAvailable }, (t) => {
+  const { rawEvent } = setup(t);
+  const result = rawEvent('claude', 'continue task facade-cafe');
+  assert.equal(result.decision, undefined);
+  assert.match(result.hookSpecificOutput.additionalContext, /No automatic handoff task matches "facade-cafe".*saved checkpoint/);
+});
+
+test('a partial change list says how many paths it leaves out', { skip: !pythonAvailable }, (t) => {
+  const { project, event } = setup(t);
+  for (let index = 0; index < 11; index += 1) writeFileSync(join(project, `file-${index}.txt`), 'x');
+  writeFileSync(join(project, 'password-reset.txt'), 'x');
+  event('codex', 'Edit many files marker ivy-4.');
+  const handoff = event('claude', 'continue');
+  assert.match(handoff, /"omitted": 4/);
+  assert.doesNotMatch(handoff, /password-reset/);
+});
+
+test('a skipped transcript says why recent turns are missing', { skip: !voyagerAvailable }, (t) => {
+  const { base, project, event } = setup(t);
+  const transcript = join(base, `rollout-${codexSession}.jsonl`);
+  const meta = JSON.stringify({ type: 'session_meta', payload: { id: codexSession, cwd: project, source: 'cli' } });
+  writeFileSync(transcript, meta + '\n' + 'x'.repeat(21 * 1024 * 1024) + '\n');
+  event('codex', 'Large session marker oak-9.', { transcript });
+  assert.match(event('claude', 'continue'), /oak-9[\s\S]*because the transcript exceeds 20 MiB|because the transcript exceeds 20 MiB[\s\S]*oak-9/);
+  const missing = join(base, `rollout-${secondSession}.jsonl`);
+  event('codex', 'Second marker elm-7.', { transcript: missing, session: secondSession });
+  const handoff = event('claude', 'continue task dab3a1d9', { session: claudeSession.replace('a4ee', 'c4ee') });
+  assert.match(handoff, /elm-7/);
+  assert.match(handoff, /because the transcript file is missing/);
+});
+
+test('a source that wrote its transcript moments ago is reported as possibly running', { skip: !voyagerAvailable }, (t) => {
+  const { base, project, event } = setup(t);
+  const record = (sid) => {
+    const transcript = join(base, `rollout-${sid}.jsonl`);
+    const lines = [
+      { type: 'session_meta', payload: { id: sid, cwd: project, source: 'cli' } },
+      { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Working.' }] } },
+    ];
+    writeFileSync(transcript, lines.map((entry) => JSON.stringify(entry)).join('\n') + '\n');
+    return transcript;
+  };
+  event('codex', 'Live marker fern-1.', { transcript: record(codexSession) });
+  assert.match(event('claude', 'continue'), /fern-1[\s\S]*may still be running|may still be running[\s\S]*fern-1/);
+
+  const old = record(secondSession);
+  event('codex', 'Idle marker fern-2.', { transcript: old, session: secondSession });
+  utimesSync(old, new Date(Date.now() - 600_000), new Date(Date.now() - 600_000));
+  const idle = event('claude', 'continue task dab3a1d9', { session: claudeSession.replace('a4ee', 'c4ee') });
+  assert.match(idle, /fern-2/);
+  assert.doesNotMatch(idle, /may still be running/);
+});
+
+test('a slow first Git call is tolerated, and a stalled one is reported', { skip: !pythonAvailable }, (t) => {
+  const { base, event, rawEvent } = setup(t);
+  event('codex', 'Cold start marker larch-3.');
+  const realGit = join(execFileSync('git', ['--exec-path'], { encoding: 'utf8' }).trim(), 'git');
+  const shim = (seconds) => {
+    const bin = join(base, `bin-${seconds}`);
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'git'), `#!/bin/sh\ncase "$*" in *show-toplevel*) sleep ${seconds};; esac\nexec '${realGit}' "$@"\n`, { mode: 0o755 });
+    return { PATH: `${bin}:${process.env.PATH}` };
+  };
+  assert.match(event('claude', 'continue', { env: shim(3) }), /larch-3/);
+  const stalled = rawEvent('claude', 'continue', { env: shim(6), session: claudeSession.replace('a4ee', 'c4ee') });
+  assert.equal(stalled.decision, 'block');
+  assert.match(stalled.reason, /No handoff .* \(Git did not respond in time\)/);
 });
 
 test('the device hook scopes by checkout and de-duplicates a concurrent project hook', { skip: !pythonAvailable }, async (t) => {
