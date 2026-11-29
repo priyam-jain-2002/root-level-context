@@ -153,4 +153,4 @@ def open_tool_calls(events: list[dict[str, Any]]) -> list[OpenToolCall]:
                 pending[call_id]["status"] = "quota error"
             elif not BACKGROUND.search(result):
                 pending.pop(call_id, None)
-    return list(pending.values())[-3:]
+    return list(pending.values())
