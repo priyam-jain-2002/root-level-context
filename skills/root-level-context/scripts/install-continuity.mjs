@@ -85,9 +85,11 @@ for (const { relative, provider, userPath } of configs) {
   const data = previous ? JSON.parse(previous) : {};
   const before = JSON.stringify(data);
   const command = [pythonArg, hook, provider, project ?? '--current-checkout'].map(quote).join(' ');
-  const entries = (data.hooks ??= {}).UserPromptSubmit ??= [];
-  if (!entries.some((entry) => entry.hooks?.some((handler) => handler.command === command))) {
-    entries.push({ hooks: [{ type: 'command', command, timeout: 8 }] });
+  for (const event of ['UserPromptSubmit', 'Stop']) {
+    const entries = (data.hooks ??= {})[event] ??= [];
+    if (!entries.some((entry) => entry.hooks?.some((handler) => handler.command === command))) {
+      entries.push({ hooks: [{ type: 'command', command, timeout: 8 }] });
+    }
   }
   if (provider === 'claude' && ollama) {
     const env = data.env ??= {};

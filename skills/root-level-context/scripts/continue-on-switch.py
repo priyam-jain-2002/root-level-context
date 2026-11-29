@@ -16,7 +16,8 @@ from pathlib import Path
 from typing import Literal, TypedDict, cast
 
 from continuity_evidence import (
-    PRIVATE, OpenToolCall, TestOutcome, git, open_tool_calls, repository_state, test_evidence,
+    PRIVATE, Checkpoint, Message, TestOutcome, durable_messages, git,
+    open_tool_calls, render_messages, repository_state, safe_text, short, test_evidence, unique_messages,
 )
 
 Provider = Literal["codex", "claude"]
@@ -33,17 +34,13 @@ MAX_CONTEXT_BYTES = 4_096
 PROVIDER_NOTICE = re.compile(r"^<(?:task-notification|system-reminder|local-command-(?:stdout|stderr))>")
 
 
-class Message(TypedDict):
-    role: Literal["user", "assistant"]
-    text: str
-
-
 class HookEvent(TypedDict, total=False):
     cwd: str
     hook_event_name: str
     prompt: str
     session_id: str
     transcript_path: str | None
+    last_assistant_message: str | None
 
 
 @dataclass(frozen=True)
@@ -57,6 +54,7 @@ class Session:
     branch: str = ""
     goal: str = ""
     snapshot: str = ""
+    checkpoint: Checkpoint | None = None
 
     @property
     def task(self) -> str:
@@ -66,10 +64,6 @@ class Session:
 class HookOutput(TypedDict, total=False):
     additionalContext: str
     systemMessage: str
-
-
-def short(text: str, limit: int) -> str:
-    return text.encode("utf-8")[:limit].decode("utf-8", errors="ignore")
 
 
 def workspace(cwd: str) -> Path:
@@ -137,11 +131,12 @@ def save(path: Path, session: Session) -> None:
 
 
 def prior_evidence(
-    provider: Provider, prior: Session, project: Path,
-) -> tuple[list[Message], list[TestOutcome], list[OpenToolCall], bool]:
+    provider: Provider, prior: Session, project: Path, final_message: str = "",
+) -> tuple[Checkpoint, bool]:
     messages: list[Message] = []
-    outcomes: list[TestOutcome] = []
-    open_calls: list[OpenToolCall] = []
+    previous = prior.checkpoint or {"messages": [], "outcomes": [], "open_calls": {}}
+    outcomes = {entry["test"]: entry for entry in previous["outcomes"]}
+    pending = previous["open_calls"]
     read_native = False
     if prior.transcript:
         path = Path(prior.transcript)
@@ -150,47 +145,64 @@ def prior_evidence(
             and path.name.endswith(f"{prior.session_id}.jsonl")
             and path.stat().st_size <= MAX_TRANSCRIPT_BYTES
         ):
-            # The pinned upstream readers normalize native records and provenance.
-            from voyager.adapters.claude import ClaudeAdapter
-            from voyager.adapters.codex import CodexAdapter
-
-            reader = CodexAdapter() if provider == "codex" else ClaudeAdapter()
             try:
+                # The pinned upstream readers normalize native records and provenance.
+                from voyager.adapters.claude import ClaudeAdapter
+                from voyager.adapters.codex import CodexAdapter
+
+                reader = CodexAdapter() if provider == "codex" else ClaudeAdapter()
                 bundle = reader.parse(path)
-            except (OSError, ValueError, TypeError, KeyError):
+                if bundle and (
+                    bundle["session"].get("native_session_id") != prior.session_id
+                    or not bundle["session"].get("cwd")
+                    or workspace(bundle["session"]["cwd"]) != project
+                ):
+                    bundle = None
+            except (ImportError, OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
                 bundle = None
             if bundle:
-                session = bundle["session"]
-                if (
-                    session.get("native_session_id") == prior.session_id
-                    and session.get("cwd") and workspace(session["cwd"]) == project
-                ):
-                    read_native = True
-                    outcomes = test_evidence(bundle["events"])
-                    open_calls = open_tool_calls(bundle["events"])
-                    for event in bundle["events"]:
-                        text = event.get("content")
-                        if not isinstance(text, str) or not text.strip():
-                            continue
-                        text = text.strip()
-                        if event["kind"] == "user" and event["origin"] == "human":
-                            if not CONTINUE.fullmatch(text) and not PROVIDER_NOTICE.match(text):
-                                messages.append({"role": "user", "text": text})
-                        elif event["kind"] == "assistant":
-                            messages.append({"role": "assistant", "text": text})
+                read_native = True
+                for outcome in test_evidence(bundle["events"]):
+                    outcomes.pop(outcome["test"], None)
+                    outcomes[outcome["test"]] = outcome
+                pending = open_tool_calls(bundle["events"], pending)
+                for event in bundle["events"]:
+                    if event["kind"] not in ("user", "assistant"):
+                        continue
+                    raw = event.get("content")
+                    if not isinstance(raw, str) or PROVIDER_NOTICE.match(raw.lstrip()):
+                        continue
+                    content = short(safe_text(raw), 1_100)
+                    if not content:
+                        continue
+                    if event["kind"] == "user" and event["origin"] == "human":
+                        if not any(pattern.fullmatch(content) for pattern in (CONTINUE, TASK_SELECTION, TASK_LIST)):
+                            messages.append({"role": "user", "text": content})
+                    elif event["kind"] == "assistant":
+                        messages.append({"role": "assistant", "text": content})
     # A rejected request may never have reached its native transcript.
-    last_user = next((m["text"] for m in reversed(messages) if m["role"] == "user"), "")
-    if prior.prompt and not last_user.startswith(prior.prompt):
-        pending: Message = {"role": "user", "text": prior.prompt}
-        if prior.inherited:
-            messages.insert(0, pending)
-        else:
-            messages.append(pending)
-    return messages, outcomes, open_calls, read_native
+    last_user = next((m["text"] for m in reversed(messages or previous["messages"]) if m["role"] == "user"), "")
+    prompt = safe_text(prior.prompt)
+    if prompt and not prior.inherited and not last_user.startswith(prompt):
+        messages.append({"role": "user", "text": prompt})
+    if final_message:
+        # Some clients send Stop before flushing the final answer to disk.
+        messages.append({"role": "assistant", "text": final_message})
+    # A compacted transcript can lose early decisions. Keep bounded excerpts locally.
+    combined = unique_messages(previous["messages"] + messages)
+    decisions = durable_messages(combined)[-8:]
+    recent = combined[-12:]
+    return {
+        "messages": [message for message in combined if message in decisions or message in recent],
+        "outcomes": list(outcomes.values())[-6:],
+        "open_calls": pending,
+    }, read_native
 
 
-def context(provider: Provider, prior: Session, project: Path) -> tuple[str, str]:
-    messages, outcomes, open_calls, read_native = prior_evidence(provider, prior, project)
+def context(
+    provider: Provider, prior: Session, project: Path, checkpoint: Checkpoint,
+    history: list[Session], read_native: bool,
+) -> str:
     current = repository_state(project)
     git_summary = json.dumps(current, ensure_ascii=False)
     while len(git_summary.encode("utf-8")) > 720 and current["changes"]:
@@ -206,14 +218,11 @@ def context(provider: Provider, prior: Session, project: Path) -> tuple[str, str
         prefix += ("Tool state is unknown because no native transcript was read. Check the actual "
                    "process, files, or service state before retrying any tool.\n")
     room = MAX_CONTEXT_BYTES - len(prefix.encode("utf-8"))
-    if prior.snapshot and not read_native:
-        body = prior.snapshot
-        if prior.prompt and not prior.inherited:
-            pending = "Latest recorded request: " + json.dumps(prior.prompt, ensure_ascii=False) + "\n"
-            body = short(pending, min(1_200, room // 2)) + short(body, room - min(1_200, room // 2))
-        return prefix + short(body, room), prior.snapshot
-    goal = prior.goal or next((m["text"] for m in messages if m["role"] == "user"), "")
+    messages = checkpoint["messages"]
+    goal = safe_text(prior.goal) or next((m["text"] for m in messages if m["role"] == "user"), "")
     header = "Original task request: " + json.dumps(short(goal, 420), ensure_ascii=False) + "\n"
+    older = [item.checkpoint for item in history if item.checkpoint]
+    open_calls = [call for item in older + [checkpoint] for call in item["open_calls"].values()]
     if open_calls:
         header += (
             "Tool effects need verification. A recorded request could be running or have made partial changes. "
@@ -223,24 +232,29 @@ def context(provider: Provider, prior: Session, project: Path) -> tuple[str, str
             header += f"{len(open_calls) - 3} earlier tool requests are also unconfirmed.\n"
         for call in open_calls[-3:]:
             header += "Tool request to check: " + json.dumps(call, ensure_ascii=False) + "\n"
-    for outcome in outcomes:
+    outcomes: dict[str, TestOutcome] = {}
+    for item in older + [checkpoint]:
+        for outcome in item["outcomes"]:
+            outcomes.pop(outcome["test"], None)
+            outcomes[outcome["test"]] = outcome
+    tests = ""
+    for outcome in reversed(list(outcomes.values())):
         line = "Recorded test outcome: " + json.dumps(outcome, ensure_ascii=False) + "\n"
-        if len((header + line).encode("utf-8")) < min(1_250, room // 2):
-            header += line
-    recent: list[str] = []
+        if len((tests + line).encode("utf-8")) <= min(750, room // 4):
+            tests += line
+    header += tests
     remaining = room - len(header.encode("utf-8"))
-    for entry in reversed(messages[-6:]):
-        allowance = min(1_100, remaining - 60)
-        if allowance < 80:
-            break
-        line = json.dumps({"role": entry["role"], "text": short(entry["text"], allowance)}, ensure_ascii=False) + "\n"
-        size = len(line.encode("utf-8"))
-        if size > remaining:
-            break
-        recent.append(line)
-        remaining -= size
-    body = short(header + "".join(reversed(recent)), room)
-    return prefix + body, body
+    recent = messages[-6:]
+    earlier = unique_messages([m for item in older for m in item["messages"]] + messages[:-6])
+    earlier = [m for m in earlier if m not in recent and m["text"] != goal]
+    preferred = durable_messages(earlier)
+    earlier = [m for m in earlier if m not in preferred][-4:] + preferred[-6:]
+    history_text = render_messages(earlier, min(950, remaining // 2), 420)
+    if not older and not read_native and prior.snapshot:
+        # Pre-upgrade records kept only rendered text. Migrate on read without re-injecting raw logs.
+        history_text = short(safe_text(prior.snapshot) + "\n", min(950, remaining // 2))
+    body = render_messages(recent, remaining - len(history_text.encode("utf-8")), 950)
+    return prefix + short(header + history_text + body, room)
 
 
 def checkout_sessions(state: Path, branch: str) -> list[tuple[Provider, Session]]:
@@ -304,14 +318,15 @@ def select(
 
 
 def handle(provider: Provider, configured_project: Path | None, event: HookEvent) -> HookOutput | None:
-    if event.get("hook_event_name") != "UserPromptSubmit":
+    hook = event.get("hook_event_name")
+    if hook not in ("UserPromptSubmit", "Stop"):
         return None
     session_id = event.get("session_id")
     prompt = event.get("prompt")
     if not isinstance(session_id, str) or not SESSION_ID.fullmatch(session_id):
         return None
     cwd = event.get("cwd")
-    if not isinstance(prompt, str) or not prompt.strip():
+    if hook == "UserPromptSubmit" and (not isinstance(prompt, str) or not prompt.strip()):
         return None
     if not isinstance(cwd, str) or not Path(cwd).is_absolute():
         return None
@@ -325,18 +340,33 @@ def handle(provider: Provider, configured_project: Path | None, event: HookEvent
     fd = os.open(state / ".lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        return handoff(provider, project, state, session_id, prompt, event.get("transcript_path"))
+        final = event.get("last_assistant_message")
+        return handoff(
+            provider, project, state, session_id,
+            prompt if hook == "UserPromptSubmit" else None, event.get("transcript_path"),
+            short(safe_text(final), 1_100) if isinstance(final, str) else "",
+        )
 
 
 def handoff(
     provider: Provider, project: Path, state: Path,
-    session_id: str, prompt: str, transcript: str | None,
+    session_id: str, prompt: str | None, transcript: str | None,
+    final_message: str,
 ) -> HookOutput | None:
     branch = branch_name(project)
     own_path = record_path(state, provider, session_id, branch)
     own = load(own_path) or load(state / f"{provider}-{session_id}.json")
     if own and own.branch != branch:
         own = None
+    if not isinstance(transcript, str):
+        transcript = own.transcript if own else None
+    if prompt is None:
+        if own and transcript_is_branch_scoped(state, provider, own):
+            source = replace(own, transcript=transcript)
+            checkpoint, read_native = prior_evidence(provider, source, project, final_message)
+            if read_native or final_message:
+                save(own_path, replace(source, checkpoint=checkpoint))
+        return None
     other_provider: Provider = "claude" if provider == "codex" else "codex"
     now = time.time()
     if TASK_LIST.fullmatch(prompt.strip()):
@@ -344,34 +374,54 @@ def handoff(
         return {"systemMessage": ("Known tasks in this checkout:\n" + task_labels(records))
                 if records else "No handoff tasks have been recorded in this checkout."}
     explicit = TASK_SELECTION.fullmatch(prompt.strip())
-    if not isinstance(transcript, str):
-        transcript = own.transcript if own else None
     if not explicit and not CONTINUE.fullmatch(prompt.strip()):
-        bounded = short(prompt.strip(), 1_100)
+        bounded = short(safe_text(prompt), 1_100)
         save(own_path, Session(
             session_id, transcript, bounded, now,
             task_id=own.task if own else session_id, branch=branch,
             goal=(own.goal or own.prompt) if own else bounded,
             snapshot=own.snapshot if own else "",
+            checkpoint=own.checkpoint if own else None,
         ))
         return None
     # A chat bound to a task on another branch must not adopt this branch's task.
     bound = own or next(
         (r for p in state.glob(f"{provider}-{session_id}-*.json") if (r := load(p))), None,
     )
+    records = checkout_sessions(state, branch)
     other, notice = select(
-        checkout_sessions(state, branch), provider, bound,
+        records, provider, bound,
         explicit[1].lower() if explicit else None, now,
     )
     if not other:
         return {"systemMessage": notice} if notice else None
     source = other if transcript_is_branch_scoped(state, other_provider, other) else replace(other, transcript=None)
-    result, snapshot = context(other_provider, source, project)
+    checkpoint, read_native = prior_evidence(other_provider, source, project)
+    participants = sorted(
+        ((client, record) for client, record in records if record.task == other.task and record != other),
+        key=lambda item: item[1].updated,
+    )
+    history = [record for _, record in participants]
+    # A previously interrupted call can finish after the user switches providers.
+    recheck = [
+        (index, client, record) for index, (client, record) in enumerate(participants)
+        if record.transcript and record.checkpoint and record.checkpoint["open_calls"]
+    ]
+    for index, client, record in recheck[-2:]:
+        if transcript_is_branch_scoped(state, client, record):
+            refreshed, live = prior_evidence(client, record, project)
+            if live:
+                history[index] = replace(record, checkpoint=refreshed)
+                save(record_path(state, client, record.session_id, branch), history[index])
+                if client == provider and record == own:
+                    own = history[index]
+    result = context(other_provider, source, project, checkpoint, history, read_native)
     save(record_path(state, other_provider, other.session_id, branch),
-         replace(other, snapshot=snapshot, branch=branch))
+         replace(other, checkpoint=checkpoint, branch=branch))
     save(own_path, Session(
         session_id, transcript, other.prompt, now, True, other.task, branch,
-        other.goal or other.prompt, snapshot,
+        other.goal or other.prompt, other.snapshot,
+        checkpoint=own.checkpoint if own else None,
     ))
     return {"additionalContext": result}
 

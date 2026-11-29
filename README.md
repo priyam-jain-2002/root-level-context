@@ -16,7 +16,7 @@ node "$HOME/.agents/skills/root-level-context/scripts/install-continuity.mjs" --
 
 To switch, open the other client in the same checkout and say `continue`. It sees the task objective, the latest request, recent conversation, current changed paths, and selected test evidence. If recent tasks overlap, the hook displays the candidate titles and IDs. Pick one with `continue task <id>` in a fresh chat. Open a separate worktree when parallel tasks also need independent working files.
 
-The hook can continue an unambiguous task after 48 hours. Once selected for transfer, its evidence survives loss of the source transcript. See the [handoff state decision](decision.d/005-task-state-and-verification.md).
+The hook can continue an unambiguous task after 48 hours. Completed turns and previous transfers leave bounded local checkpoints so earlier decisions and test evidence can survive transcript loss and repeated switches. Re-run the installer once after upgrading an existing installation to register the completed-turn hook. See the [handoff state decision](decision.d/005-task-state-and-verification.md).
 
 ## Develop on macOS or Linux
 

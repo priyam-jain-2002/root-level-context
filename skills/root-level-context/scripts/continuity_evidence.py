@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import shlex
 import subprocess
@@ -28,6 +29,10 @@ QUOTA_ERROR = re.compile(
     r"quota\s+(?:exhausted|exceeded)|rate[- ]limit(?:ed|\s+exceeded))\b",
     re.I,
 )
+DURABLE_REQUEST = re.compile(
+    r"\b(?:always|never|must|preserve|keep|avoid|require(?:ment)?|decision|blocked|"
+    r"next (?:step|action)|do not|don't|only)\b", re.I,
+)
 
 
 class RepositoryState(TypedDict):
@@ -45,6 +50,49 @@ class OpenToolCall(TypedDict, total=False):
     tool: str
     test: str
     status: Literal["unconfirmed", "quota error"]
+
+
+class Message(TypedDict):
+    role: Literal["user", "assistant"]
+    text: str
+
+
+class Checkpoint(TypedDict):
+    messages: list[Message]
+    outcomes: list[TestOutcome]
+    open_calls: dict[str, OpenToolCall]
+
+
+def short(text: str, limit: int) -> str:
+    return text.encode("utf-8")[:limit].decode("utf-8", errors="ignore")
+
+
+def safe_text(text: str) -> str:
+    return "\n".join(line for line in text.splitlines() if not PRIVATE.search(line)).strip()
+
+
+def unique_messages(messages: list[Message]) -> list[Message]:
+    return list({
+        (m["role"], m["text"]): m for m in messages if m["text"]
+    }.values())
+
+
+def durable_messages(messages: list[Message]) -> list[Message]:
+    return [m for m in messages if DURABLE_REQUEST.search(m["text"])]
+
+
+def render_messages(messages: list[Message], budget: int, limit: int) -> str:
+    lines: list[str] = []
+    for message in reversed(messages):
+        if budget < 80:
+            break
+        entry = {**message, "text": short(message["text"], min(limit, budget - 40))}
+        line = json.dumps(entry, ensure_ascii=False) + "\n"
+        size = len(line.encode("utf-8"))
+        if size <= budget:
+            lines.append(line)
+            budget -= size
+    return "".join(reversed(lines))
 
 
 def git(project: Path, *args: str) -> str:
@@ -131,11 +179,13 @@ def test_evidence(events: list[dict[str, Any]]) -> list[TestOutcome]:
     return outcomes[-3:]
 
 
-def open_tool_calls(events: list[dict[str, Any]]) -> list[OpenToolCall]:
-    pending: dict[str, OpenToolCall] = {}
+def open_tool_calls(
+    events: list[dict[str, Any]], previous: dict[str, OpenToolCall],
+) -> dict[str, OpenToolCall]:
+    pending = previous.copy()
     for event in events:
         call_id = event.get("tool_call_id")
-        if not isinstance(call_id, str):
+        if not isinstance(call_id, str) or not TOOL_LABEL.fullmatch(call_id):
             continue
         if event.get("kind") == "tool_call":
             name = event.get("tool_name")
@@ -150,7 +200,7 @@ def open_tool_calls(events: list[dict[str, Any]]) -> list[OpenToolCall]:
         elif event.get("kind") == "tool_result" and call_id in pending:
             result = recorded_output(event)
             if QUOTA_ERROR.search(result):
-                pending[call_id]["status"] = "quota error"
+                pending[call_id] = {**pending[call_id], "status": "quota error"}
             elif not BACKGROUND.search(result):
                 pending.pop(call_id, None)
-    return list(pending.values())
+    return pending

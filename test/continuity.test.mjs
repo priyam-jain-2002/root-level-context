@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const script = fileURLToPath(new URL('../skills/root-level-context/scripts/continue-on-switch.py', import.meta.url));
+const installer = fileURLToPath(new URL('../skills/root-level-context/scripts/install-continuity.mjs', import.meta.url));
 const python = process.env.ROOT_LEVEL_CONTEXT_TEST_PYTHON || 'python3';
 const pythonAvailable = spawnSync(python, ['--version']).status === 0;
 const voyagerAvailable = spawnSync(python, ['-c', 'import voyager']).status === 0;
@@ -29,11 +30,12 @@ function setup(t) {
   const invocation = (provider, prompt, options = {}) => {
     const sid = options.session ?? (provider === 'codex' ? codexSession : claudeSession);
     const input = JSON.stringify({
-      hook_event_name: 'UserPromptSubmit',
+      hook_event_name: options.hook ?? 'UserPromptSubmit',
       cwd: options.cwd ?? project,
       prompt,
       session_id: sid,
       transcript_path: options.transcript ?? null,
+      last_assistant_message: options.final ?? null,
     });
     const args = [script, provider, options.repo ?? project];
     const settings = {
@@ -136,6 +138,34 @@ test('the device hook scopes by checkout and de-duplicates a concurrent project 
   assert.match(event('claude', 'continue', { ...device, cwd: unrelated }), /river-813/);
 });
 
+test('the skill installer adds the completion hook once and preserves existing settings', { skip: !voyagerAvailable }, (t) => {
+  const { base } = setup(t);
+  const codex = join(base, 'codex-settings');
+  const claude = join(base, 'claude-settings');
+  mkdirSync(codex);
+  mkdirSync(claude);
+  const alternate = { type: 'command', command: 'echo other-hook' };
+  writeFileSync(join(codex, 'hooks.json'), JSON.stringify({ hooks: { Stop: [{ hooks: [alternate] }] } }));
+  writeFileSync(join(claude, 'settings.json'), JSON.stringify({ model: 'fixture-model' }));
+  const env = { ...process.env, CODEX_HOME: codex, CLAUDE_CONFIG_DIR: claude };
+  const entryPoint = spawnSync(python, ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8' }).stdout.trim();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    execFileSync(process.execPath, [installer, '--all-checkouts', entryPoint], { env });
+  }
+  const codexSettings = JSON.parse(readFileSync(join(codex, 'hooks.json'), 'utf8'));
+  const claudeSettings = JSON.parse(readFileSync(join(claude, 'settings.json'), 'utf8'));
+  assert.equal(claudeSettings.model, 'fixture-model');
+  assert.deepEqual(codexSettings.hooks.Stop[0].hooks, [alternate]);
+  for (const settings of [codexSettings, claudeSettings]) {
+    for (const name of ['UserPromptSubmit', 'Stop']) {
+      const managed = settings.hooks[name].flatMap((entry) => entry.hooks)
+        .filter((hook) => hook.command.includes('continue-on-switch.py'));
+      assert.equal(managed.length, 1);
+      assert.match(managed[0].command, /--current-checkout/);
+    }
+  }
+});
+
 test('two active tasks require a choice and an existing session stays bound to its task', { skip: !pythonAvailable }, (t) => {
   const { rawEvent, event } = setup(t);
   event('codex', 'Investigate the purple task.');
@@ -233,6 +263,94 @@ test('a real failed test and dirty file survive beyond 48 hours and transcript d
 
   rmSync(transcript);
   assert.match(event('codex', 'continue'), /Recorded test outcome:.*"exit": 1/);
+});
+
+test('three switches retain the original decision and interrupted tool evidence', { skip: !voyagerAvailable }, (t) => {
+  const { base, project, event } = setup(t);
+  const goal = 'Implement the export.';
+  const decision = 'Preserve all original timestamps.';
+  const codexLog = join(base, `rollout-${codexSession}.jsonl`);
+  const claudeLog = join(base, `${claudeSession}.jsonl`);
+  const claudeRow = (role, text) => ({
+    type: role, cwd: project, sessionId: claudeSession,
+    message: { role, content: [{ type: 'text', text }] },
+  });
+  const writeLog = (path, rows) => writeFileSync(path, rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
+  event('codex', goal, { transcript: codexLog });
+  event('codex', decision, { transcript: codexLog });
+  event('codex', 'Test the export.', { transcript: codexLog });
+  writeLog(codexLog, [
+    { type: 'session_meta', payload: { id: codexSession, cwd: project, source: 'cli' } },
+    ...[goal, decision, 'Test the export.'].map((text, order) => ({
+      type: 'response_item', metadata: { user_input_order: order },
+      payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] },
+    })),
+    { type: 'response_item', payload: { type: 'function_call', name: 'write_export', call_id: 'one', arguments: '{"private":"synthetic-private-args"}' } },
+  ]);
+  writeLog(claudeLog, [claudeRow('user', 'continue'), claudeRow('assistant', 'The export check is red.')]);
+  const first = event('claude', 'continue', { transcript: claudeLog });
+  assert.match(first, /original timestamps/);
+  assert.match(first, /write_export.*unconfirmed/);
+  rmSync(codexLog);
+  event('claude', 'Check the output path.', { transcript: claudeLog });
+  const second = event('codex', 'continue', { session: secondSession });
+  assert.match(second, /Continue task 62c32888/);
+  assert.match(second, /original timestamps/);
+  assert.match(second, /export check is red/);
+  assert.match(second, /write_export.*unconfirmed/);
+  assert.doesNotMatch(second, /synthetic-private-args/);
+  rmSync(claudeLog);
+  const third = event('claude', 'continue', { session: claudeSession.replace('a4ee', 'b4ee') });
+  assert.match(third, /original timestamps/);
+  assert.match(third, /export check is red/);
+  assert.ok(Buffer.byteLength(third) <= 4096);
+});
+
+test('a Stop hook checkpoints completed work before the first transfer', { skip: !voyagerAvailable }, (t) => {
+  const { base, project, event } = setup(t);
+  const transcript = join(base, `rollout-${codexSession}.jsonl`);
+  const entries = [
+    { type: 'session_meta', payload: { id: codexSession, cwd: project, source: 'cli' } },
+    { type: 'response_item', payload: { type: 'function_call', name: 'exec_command', call_id: 'check', arguments: '{"cmd":"npm test"}' } },
+    { type: 'response_item', payload: { type: 'function_call_output', call_id: 'check', output: 'Exit code: 1\nAssertion: timestamp was replaced' } },
+  ];
+  event('codex', 'Implement the export.', { transcript });
+  writeFileSync(transcript, entries.map((entry) => JSON.stringify(entry)).join('\n') + '\n');
+  assert.equal(event('codex', undefined, {
+    hook: 'Stop', transcript, final: 'Decision: keep the original timestamps.\napi_key=synthetic-credential-line',
+  }), '');
+  rmSync(transcript);
+  const handoff = event('claude', 'continue');
+  assert.match(handoff, /original timestamps/);
+  assert.match(handoff, /Recorded test outcome:.*npm test.*timestamp was replaced/);
+  assert.match(handoff, /Tool state is unknown/);
+  assert.doesNotMatch(handoff, /synthetic-credential-line/);
+});
+
+test('a late terminal tool result clears only its own unfinished request', { skip: !voyagerAvailable }, (t) => {
+  const { base, project, event } = setup(t);
+  const transcript = join(base, 'rollout-' + codexSession + '.jsonl');
+  const call = (name, call_id) => ({ type: 'response_item', payload: { type: 'function_call', name, call_id, arguments: '{}' } });
+  const records = [
+    { type: 'session_meta', payload: { id: codexSession, cwd: project, source: 'cli' } },
+    call('complete_later', 'late'),
+    call('still_running', 'pending'),
+  ];
+  writeFileSync(transcript, records.map((entry) => JSON.stringify(entry)).join('\n') + '\n');
+  event('codex', 'Check the two operations.', { transcript });
+  const first = event('claude', 'continue');
+  assert.match(first, /complete_later.*unconfirmed/);
+  assert.match(first, /still_running.*unconfirmed/);
+  writeFileSync(join(project, 'operation-receipt.txt'), 'The completed operation wrote this receipt once.');
+  appendFileSync(transcript, JSON.stringify({
+    type: 'response_item',
+    payload: { type: 'function_call_output', call_id: 'late', output: 'Exit code: 0' },
+  }) + '\n');
+  event('claude', 'Check existing receipts before retrying.');
+  const next = event('codex', 'continue', { session: secondSession });
+  assert.doesNotMatch(next, /Tool request to check:.*complete_later/);
+  assert.match(next, /still_running.*unconfirmed/);
+  assert.match(next, /operation-receipt.txt/);
 });
 
 test('quota interruption hands over dirty files and unconfirmed tool requests without their arguments', { skip: !voyagerAvailable }, (t) => {
