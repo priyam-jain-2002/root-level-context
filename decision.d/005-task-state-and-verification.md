@@ -6,7 +6,17 @@ The latest session per client is an unreliable selector for parallel work. Keep 
 
 Records from earlier versions that lack branch metadata are excluded from automatic selection. A new prompt in the original client establishes the branch. If one native session has activity on two branches, use the branch-specific goal, latest request, and any existing snapshot without re-reading the shared transcript.
 
-Use 48 hours only to prefer recent candidates when there are several. An unambiguous old task remains available. Explicit `continue task <id>` selects a task in the current checkout. Snapshot the bounded evidence at transfer time so the task can outlive the native transcript. If the transcript is removed before the first transfer, the recorded objective and latest request remain available. Historical named checkpoints have their existing manual lifecycle.
+Use 48 hours only to prefer recent candidates when there are several. An unambiguous old task remains available. Explicit `continue task <id>` selects a task in the current checkout. Historical named checkpoints have their existing manual lifecycle.
+
+### Checkpoint completed turns and combine task evidence
+
+Each confirmed session now saves a structured checkpoint after a completed turn and at handoff. Source hooks also record the objective and latest request before inference. A receiving chat keeps its own checkpoint, and the handoff gathers earlier evidence only from sessions bound to the selected task and checkout branch. It reserves space for earlier decisions and the current request within the 4,096-byte response. Common credential lines and raw tool arguments are excluded. Git state is sampled from the current checkout when continuing.
+
+The pinned sessionFlow adapters give the implementation native event parsing and provenance. sessionFlow WorkThreads combine sessions through an indexed database and explicit checkpoint writes. Retaining small records in the existing scoped store avoids requiring a full history index or an additional task workflow on each device.
+
+Tool requests are correlated within their source session. A missing result remains unconfirmed across switches. While source transcripts remain available, the handoff refreshes the recent unfinished requests and removes only those with a recorded terminal result. If a provider gets interrupted before the corresponding transcript event is written, the receiver must rely on the available evidence and reconcile the actual process, file, or service.
+
+Regression tests cover a three-switch round trip with the first two transcripts deleted, deletion before the first switch after a completed turn, and a terminal result arriving after the first switch. They assert preservation of the original decision, the latest failing check, scope isolation, and correlation of late results with the correct tool request.
 
 The receiving hook samples the current Git HEAD and changed paths, reads eligible native turns with sessionFlow, and correlates supported test commands with recorded results. It carries selected failure excerpts, and excludes arbitrary command output, provider notifications, and common credential lines. The 4,096-byte cap stays in place. Selected excerpts can still contain sensitive content, so use the same device and provider judgment as for other local tools. The Git working tree and the actual test results are authoritative.
 
