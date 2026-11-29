@@ -7,3 +7,5 @@ node_modules/
 *.db*
 coverage/
 .DS_Store
+__pycache__/
+*.py[cod]
