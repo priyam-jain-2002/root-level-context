@@ -33,6 +33,10 @@ TASK_LIST = re.compile(r"(?:list|show) handoff tasks[.!?]*", re.I)
 STATUS = re.compile(r"(?:handoff status|check handoff setup)[.!?]*", re.I)
 MAX_TRANSCRIPT_BYTES = 20 * 1024 * 1024
 MAX_CONTEXT_BYTES = 4_096
+NO_HANDOFF = (
+    "No handoff from the other client was loaded for this checkout ({}). "
+    "Type handoff status and check that both clients opened the same checkout and branch."
+)
 PROVIDER_NOTICE = re.compile(r"^<(?:task-notification|system-reminder|local-command-(?:stdout|stderr))>")
 
 
@@ -254,7 +258,8 @@ def context(
     history_text = render_messages(earlier, min(950, remaining // 2), 420)
     if not older and not read_native and prior.snapshot:
         # Pre-upgrade records kept only rendered text. Migrate on read without re-injecting raw logs.
-        history_text = short(safe_text(prior.snapshot) + "\n", min(950, remaining // 2))
+        legacy = "\n".join(line for line in prior.snapshot.splitlines() if not PRIVATE.search(line))
+        history_text = short(safe_text(legacy) + "\n", min(950, remaining // 2))
     body = render_messages(recent, remaining - len(history_text.encode("utf-8")), 950)
     return prefix + short(header + history_text + body, room)
 
@@ -351,18 +356,24 @@ def handle(provider: Provider, configured_project: Path | None, event: HookEvent
     if configured_project is not None and project != configured_project:
         return None
 
-    state = project_state(project)
-    # Native project and user hooks can fire for the same prompt in parallel.
-    # Serialize the decision so only one can supply the same context.
-    fd = os.open(state / ".lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        final = event.get("last_assistant_message")
-        return handoff(
-            provider, project, state, session_id,
-            prompt if hook == "UserPromptSubmit" else None, event.get("transcript_path"),
-            short(safe_text(final), 1_100) if isinstance(final, str) else "",
-        )
+    try:
+        state = project_state(project)
+        # Native project and user hooks can fire for the same prompt in parallel.
+        fd = os.open(state / ".lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            final = event.get("last_assistant_message")
+            return handoff(
+                provider, project, state, session_id,
+                prompt if hook == "UserPromptSubmit" else None, event.get("transcript_path"),
+                short(safe_text(final), 1_100) if isinstance(final, str) else "",
+            )
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):
+        if hook == "UserPromptSubmit" and isinstance(prompt, str) and any(
+            pattern.fullmatch(prompt.strip()) for pattern in (CONTINUE, TASK_SELECTION, STATUS, TASK_LIST)
+        ):
+            return {"systemMessage": NO_HANDOFF.format("the handoff hook failed")}
+        return None
 
 
 def handoff(
@@ -421,7 +432,11 @@ def handoff(
         explicit[1] if explicit else None, now,
     )
     if not other:
-        return {"systemMessage": notice} if notice else None
+        if notice:
+            return {"systemMessage": notice}
+        if not bound:
+            return {"systemMessage": NO_HANDOFF.format("no matching task was recorded")}
+        return None
     source = other if transcript_is_branch_scoped(state, other_provider, other) else replace(other, transcript=None)
     checkpoint, read_native = prior_evidence(other_provider, source, project)
     participants = sorted(

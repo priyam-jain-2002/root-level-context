@@ -15,18 +15,36 @@ FAILURE = re.compile(
 )
 PRIVATE = re.compile(
     r"password|authorization|bearer|(?:api.?key|access.?token|secret)\s*[:=]|"
-    r"\b(?:sk-|gh[pousr]_)",
+    r"\b(?:sk-|gh[pousr]_|AKIA[0-9A-Z]{16}|xox[abposr]-)|://[^/\s:@]+:[^/\s@]+@",
     re.I,
 )
+SECRET_VALUE = re.compile(
+    r"\b(?:sk-[\w-]{8,}|gh[pousr]_\w{8,}|AKIA[0-9A-Z]{16}|xox[abposr]-[\w-]{8,}|AIza[\w-]{30,})"
+    r"|(?<=://)[^/\s:@]+:[^/\s@]+(?=@)"
+)
+SECRET_ASSIGNMENT = re.compile(
+    r"(?P<prefix>\b(?:password|passwd|api[_ -]?key|access[_ -]?token|secret|token|authorization)\b"
+    r"""["']?\s*[:=]\s*)(?P<value>"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|"""
+    r"""(?:(?:bearer|basic)\s+)?[^\s"',;}]+)""",
+    re.I,
+)
+AUTH_VALUE = re.compile(r"\b(?:Bearer|Basic)\s+[a-z0-9._~+/-]{8,}={0,2}", re.I)
 TEST_ARGUMENT = re.compile(r"[\w./:=+@-]{1,120}")
 TOOL_LABEL = re.compile(r"[\w.-]{1,100}")
+SUBCOMMAND = re.compile(r"[a-z][a-z0-9-]{0,30}")
+# Only these programs take a subcommand; any other second word may be a private argument.
+SUBCOMMAND_TOOLS = frozenset({
+    "git", "gh", "npm", "pnpm", "yarn", "npx", "docker", "kubectl", "helm", "terraform",
+    "cargo", "go", "pip", "uv", "brew", "aws", "gcloud", "az", "vercel", "fly", "heroku",
+})
 BACKGROUND = re.compile(
     r"\b(?:running in background|process running with session id|background task (?:started|running))\b",
     re.I,
 )
 QUOTA_ERROR = re.compile(
     r"\b(?:HTTP\s+(?:status\s+)?429|429\s+too many requests|insufficient_quota|"
-    r"quota\s+(?:exhausted|exceeded)|rate[- ]limit(?:ed|\s+exceeded))\b",
+    r"quota\s+(?:exhausted|exceeded)|exceeded\s+your\s+(?:current\s+)?quota|"
+    r"rate[-_ ]limit(?:ed|[-_\s]+(?:exceeded|reached|error))|(?:status|error|code)\W{0,3}429)\b",
     re.I,
 )
 DURABLE_REQUEST = re.compile(
@@ -49,6 +67,7 @@ class TestOutcome(TypedDict, total=False):
 class OpenToolCall(TypedDict, total=False):
     tool: str
     test: str
+    command: str
     status: Literal["unconfirmed", "quota error"]
 
 
@@ -68,7 +87,7 @@ def short(text: str, limit: int) -> str:
 
 
 def safe_text(text: str) -> str:
-    return "\n".join(line for line in text.splitlines() if not PRIVATE.search(line)).strip()
+    return redact(text).strip()
 
 
 def unique_messages(messages: list[Message]) -> list[Message]:
@@ -108,14 +127,27 @@ def repository_state(project: Path) -> RepositoryState:
         head = git(project, "rev-parse", "--short=12", "HEAD")
     except subprocess.CalledProcessError:
         head = "unborn"
+    except subprocess.SubprocessError:
+        head = "unknown"
     try:
         changes = git(project, "status", "--porcelain=v1", "--untracked-files=normal").splitlines()
     except subprocess.SubprocessError:
-        changes = []
+        # Never report an unreadable working tree as clean.
+        changes = ["?? git status unavailable; inspect the working tree before editing"]
     return {
         "head": head,
         "changes": [line[:160] for line in changes[:8] if not PRIVATE.search(line)],
     }
+
+
+def redact(text: str) -> str:
+    """Mask credential values in conversation text while keeping the surrounding request."""
+    def mask(match: re.Match[str]) -> str:
+        quote = match["value"][0] if match["value"][0] in "\"'" else ""
+        return f'{match["prefix"]}{quote}[redacted]{quote}'
+
+    text = SECRET_ASSIGNMENT.sub(mask, text)
+    return AUTH_VALUE.sub("[redacted]", SECRET_VALUE.sub("[redacted]", text))
 
 
 def test_command(value: Any) -> str | None:
@@ -134,6 +166,33 @@ def test_command(value: Any) -> str | None:
     ):
         return " ".join(argv)
     return None
+
+
+def command_label(value: Any) -> str | None:
+    """Name each program and subcommand, without arguments, so the receiver knows what to verify."""
+    if not isinstance(value, str) or len(value) > 2_000:
+        return None
+    try:
+        lexer = shlex.shlex(value, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        tokens = list(lexer) + [";"]
+    except ValueError:
+        return None
+    labels: list[str] = []
+    segment: list[str] = []
+    for token in tokens:
+        if not set(token) <= set("&|;()"):
+            segment.append(token)
+            continue
+        words = [word for word in segment if "=" not in word]
+        if words and TOOL_LABEL.fullmatch(program := Path(words[0]).name):
+            sub = words[1] if (
+                program in SUBCOMMAND_TOOLS and len(words) > 1 and SUBCOMMAND.fullmatch(words[1])
+            ) else ""
+            labels.append(f"{program} {sub}".strip())
+        segment = []
+    label = "; ".join(dict.fromkeys(labels[:4]))
+    return label if label and not PRIVATE.search(label) else None
 
 
 def recorded_output(event: dict[str, Any]) -> str:
@@ -196,6 +255,8 @@ def open_tool_calls(
             command = test_command(event.get("command"))
             if command:
                 entry["test"] = command
+            elif label := command_label(event.get("command")):
+                entry["command"] = label
             pending[call_id] = entry
         elif event.get("kind") == "tool_result" and call_id in pending:
             result = recorded_output(event)

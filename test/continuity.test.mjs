@@ -39,7 +39,7 @@ function setup(t) {
     });
     const args = [script, provider, options.repo ?? project];
     const settings = {
-      encoding: 'utf8', input, env: { ...process.env, ROOT_LEVEL_CONTEXT_CONTINUITY_DIR: join(base, 'state') },
+      encoding: 'utf8', input, env: { ...process.env, ROOT_LEVEL_CONTEXT_CONTINUITY_DIR: join(base, 'state'), ...options.env },
     };
     return { args, settings };
   };
@@ -74,9 +74,12 @@ function setup(t) {
 }
 
 test('bare continue recovers a rejected prompt and stays in the selected checkout', { skip: !pythonAvailable }, (t) => {
-  const { event, unrelated } = setup(t);
+  const { event, rawEvent, unrelated } = setup(t);
   assert.equal(event('codex', 'Release marker sage-429.'), '');
-  assert.equal(event('claude', 'continue', { cwd: unrelated, repo: unrelated }), '');
+  const empty = rawEvent('claude', 'continue', { cwd: unrelated, repo: unrelated });
+  assert.equal(empty.decision, 'block');
+  assert.match(empty.reason, /No handoff from the other client was loaded/);
+  assert.doesNotMatch(empty.reason, /sage-429/);
   assert.equal(event('claude', 'continue', { cwd: unrelated }), '');
   const handoff = event('claude', 'Continue.');
   assert.match(handoff, /sage-429/);
@@ -117,6 +120,71 @@ test('an answered request is not replayed as pending after a long reply', { skip
   event('codex', 'Ship marker amber-204.', { transcript });
   const last = event('claude', 'continue').trimEnd().split('\n').at(-1);
   assert.match(last, /"role": "assistant".*amber-204 shipped/);
+});
+
+test('an unreadable working tree is never reported as clean', { skip: !pythonAvailable }, (t) => {
+  const { base, project, event } = setup(t);
+  writeFileSync(join(project, 'dirty.txt'), 'uncommitted work');
+  event('codex', 'Edit dirty.txt marker fir-3.');
+  const bin = join(base, 'bin');
+  mkdirSync(bin);
+  const realGit = join(execFileSync('git', ['--exec-path'], { encoding: 'utf8' }).trim(), 'git');
+  writeFileSync(join(bin, 'git'), `#!/bin/sh\ncase "$*" in *status*) sleep 3;; esac\nexec '${realGit}' "$@"\n`, { mode: 0o755 });
+  const handoff = event('claude', 'continue', { env: { PATH: `${bin}:${process.env.PATH}` } });
+  assert.match(handoff, /fir-3/);
+  assert.match(handoff, /git status unavailable/);
+  assert.doesNotMatch(handoff, /"changes": \[\]/);
+});
+
+test('a deleted source folder still hands over the recorded request', { skip: !voyagerAvailable }, (t) => {
+  const { base, project, event } = setup(t);
+  const folder = join(project, 'pkg');
+  mkdirSync(folder);
+  const transcript = join(base, `rollout-${codexSession}.jsonl`);
+  const lines = [
+    { type: 'session_meta', payload: { id: codexSession, cwd: folder, source: 'cli' } },
+    { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Halfway there.' }] } },
+  ];
+  writeFileSync(transcript, lines.map((entry) => JSON.stringify(entry)).join('\n') + '\n');
+  event('codex', 'Migrate pkg marker elm-5.', { transcript });
+  rmSync(folder, { recursive: true });
+  const handoff = event('claude', 'continue');
+  assert.match(handoff, /elm-5/);
+  assert.match(handoff, /Tool state is unknown/);
+});
+
+test('a failing handoff tells the receiver instead of passing a bare continue', { skip: !pythonAvailable }, (t) => {
+  const { base, event, rawEvent } = setup(t);
+  event('codex', 'Release marker hazel-6.');
+  const bin = join(base, 'bin');
+  mkdirSync(bin);
+  const realGit = join(execFileSync('git', ['--exec-path'], { encoding: 'utf8' }).trim(), 'git');
+  writeFileSync(join(bin, 'git'), `#!/bin/sh\ncase "$*" in *symbolic-ref*) sleep 3;; esac\nexec '${realGit}' "$@"\n`, { mode: 0o755 });
+  const env = { PATH: `${bin}:${process.env.PATH}` };
+  const notice = rawEvent('claude', 'continue', { env });
+  assert.equal(notice.decision, 'block');
+  assert.match(notice.systemMessage, /No handoff .* \(the handoff hook failed\)/);
+  assert.equal(event('claude', 'An unrelated request.', { env, session: secondSession }), '');
+});
+
+test('credential values are masked before conversation text crosses providers', { skip: !voyagerAvailable }, (t) => {
+  const { base, project, event } = setup(t);
+  const prompt = 'Rotate creds marker yew-8: key sk-live-SYNTHETIC123, db postgres://u:hunter2@db/x, {"api_key":"synth key with spaces"}, fix the password reset flow.';
+  event('codex', prompt);
+  const promptOnly = event('claude', 'continue');
+  assert.match(promptOnly, /yew-8.*\[redacted\].*postgres:\/\/\[redacted\]@db.*password reset flow/);
+  assert.doesNotMatch(promptOnly, /SYNTHETIC123|hunter2|synth key with spaces/);
+
+  const transcript = join(base, `rollout-${secondSession}.jsonl`);
+  const lines = [
+    { type: 'session_meta', payload: { id: secondSession, cwd: project, source: 'cli' } },
+    { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Set AWS key AKIAIOSFODNN7EXAMPLE and Authorization: Bearer eyJsynthetic1 marker yew-9.' }] } },
+  ];
+  writeFileSync(transcript, lines.map((entry) => JSON.stringify(entry)).join('\n') + '\n');
+  event('codex', 'Configure the deploy.', { transcript, session: secondSession });
+  const native = event('claude', 'continue task dab3a1d9', { session: claudeSession.replace('a4ee', 'c4ee') });
+  assert.match(native, /yew-9/);
+  assert.doesNotMatch(native, /AKIAIOSFODNN7EXAMPLE|eyJsynthetic1/);
 });
 
 test('the device hook scopes by checkout and de-duplicates a concurrent project hook', { skip: !pythonAvailable }, async (t) => {
@@ -233,7 +301,7 @@ test('detached checkouts are scoped by commit and a rebase keeps its branch', { 
   git('checkout', '-q', '--detach', 'HEAD~1');
   event('codex', 'Inspect the first commit marker cedar-118.');
   git('checkout', '-q', '--detach', branch);
-  assert.equal(event('claude', 'continue'), '');
+  assert.doesNotMatch(event('claude', 'continue'), /cedar-118/);
   git('checkout', '-q', '--detach', 'HEAD~1');
   assert.match(event('claude', 'continue'), /cedar-118/);
 
@@ -422,6 +490,24 @@ test('unconfirmed tool requests beyond the shown three are counted', { skip: !vo
   assert.doesNotMatch(handoff, /tool_1/);
 });
 
+test('unfinished commands are named without arguments and provider rate limits are flagged', { skip: !voyagerAvailable }, (t) => {
+  const { base, project, event } = setup(t);
+  const transcript = join(base, `rollout-${codexSession}.jsonl`);
+  const call = (id, cmd) => ({ type: 'response_item', payload: { type: 'function_call', name: 'exec_command', call_id: id, arguments: JSON.stringify({ cmd }) } });
+  const lines = [
+    { type: 'session_meta', payload: { id: codexSession, cwd: project, source: 'cli' } },
+    call('charge', 'curl -X POST https://api.example.test/charge-private-path'),
+    { type: 'response_item', payload: { type: 'function_call_output', call_id: 'charge', output: 'Exit code: 1\nOutput:\n{"type":"error","error":{"type":"rate_limit_error"}}' } },
+    call('push', 'git push --force origin private-branch-name'),
+  ];
+  writeFileSync(transcript, lines.map((entry) => JSON.stringify(entry)).join('\n') + '\n');
+  event('codex', 'Charge and push marker ash-2.', { transcript });
+  const handoff = event('claude', 'continue');
+  assert.match(handoff, /Tool request to check: \{"tool": "exec_command", "status": "quota error", "command": "curl"\}/);
+  assert.match(handoff, /Tool request to check: \{"tool": "exec_command", "status": "unconfirmed", "command": "git push"\}/);
+  assert.doesNotMatch(handoff, /charge-private-path|private-branch-name|--force/);
+});
+
 test('legacy state and a reused native transcript cannot cross Git branches', { skip: !voyagerAvailable }, (t) => {
   const { base, project, event, rawEvent } = setup(t);
   rawEvent('claude', 'list handoff tasks');
@@ -430,7 +516,7 @@ test('legacy state and a reused native transcript cannot cross Git branches', { 
     session_id: secondSession, updated: Date.now() / 1000, prompt: 'legacy branchless topic',
     transcript: null,
   }));
-  assert.equal(event('claude', 'continue'), '');
+  assert.doesNotMatch(event('claude', 'continue'), /legacy branchless topic/);
 
   const transcript = join(base, `rollout-${codexSession}.jsonl`);
   const lines = [
