@@ -15,7 +15,9 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Literal, TypedDict, cast
 
-from continuity_evidence import PRIVATE, git, repository_state, test_evidence
+from continuity_evidence import (
+    PRIVATE, OpenToolCall, TestOutcome, git, open_tool_calls, repository_state, test_evidence,
+)
 
 Provider = Literal["codex", "claude"]
 SESSION_ID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", re.I)
@@ -128,9 +130,12 @@ def save(path: Path, session: Session) -> None:
         Path(temp).unlink(missing_ok=True)
 
 
-def prior_evidence(provider: Provider, prior: Session, project: Path) -> tuple[list[Message], list, bool]:
+def prior_evidence(
+    provider: Provider, prior: Session, project: Path,
+) -> tuple[list[Message], list[TestOutcome], list[OpenToolCall], bool]:
     messages: list[Message] = []
-    outcomes: list = []
+    outcomes: list[TestOutcome] = []
+    open_calls: list[OpenToolCall] = []
     read_native = False
     if prior.transcript:
         path = Path(prior.transcript)
@@ -156,6 +161,7 @@ def prior_evidence(provider: Provider, prior: Session, project: Path) -> tuple[l
                 ):
                     read_native = True
                     outcomes = test_evidence(bundle["events"])
+                    open_calls = open_tool_calls(bundle["events"])
                     for event in bundle["events"]:
                         text = event.get("content")
                         if not isinstance(text, str) or not text.strip():
@@ -176,11 +182,11 @@ def prior_evidence(provider: Provider, prior: Session, project: Path) -> tuple[l
             messages.insert(0, pending)
         else:
             messages.append(pending)
-    return messages, outcomes, read_native
+    return messages, outcomes, open_calls, read_native
 
 
 def context(provider: Provider, prior: Session, project: Path) -> tuple[str, str]:
-    messages, outcomes, read_native = prior_evidence(provider, prior, project)
+    messages, outcomes, open_calls, read_native = prior_evidence(provider, prior, project)
     current = repository_state(project)
     git_summary = json.dumps(current, ensure_ascii=False)
     while len(git_summary.encode("utf-8")) > 720 and current["changes"]:
@@ -201,6 +207,13 @@ def context(provider: Provider, prior: Session, project: Path) -> tuple[str, str
         return prefix + short(body, room), prior.snapshot
     goal = prior.goal or next((m["text"] for m in messages if m["role"] == "user"), "")
     header = "Original task request: " + json.dumps(short(goal, 420), ensure_ascii=False) + "\n"
+    if open_calls:
+        header += (
+            "Tool effects need verification. A recorded request could be running or have made partial changes. "
+            "Check the actual process, files, or service state before retrying; never replay blindly.\n"
+        )
+        for call in open_calls:
+            header += "Tool request to check: " + json.dumps(call, ensure_ascii=False) + "\n"
     for outcome in outcomes:
         line = "Recorded test outcome: " + json.dumps(outcome, ensure_ascii=False) + "\n"
         if len((header + line).encode("utf-8")) < min(1_250, room // 2):

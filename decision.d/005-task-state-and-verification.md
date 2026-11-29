@@ -8,6 +8,8 @@ Use 48 hours only to prefer recent candidates when there are several. An unambig
 
 The receiving hook samples the current Git HEAD and changed paths, reads eligible native turns with sessionFlow, and correlates supported test commands with recorded results. It carries selected failure excerpts, and excludes arbitrary command output, provider notifications, and common credential lines. The 4,096-byte cap stays in place. Selected excerpts can still contain sensitive content, so use the same device and provider judgment as for other local tools. The Git working tree and the actual test results are authoritative.
 
+A quota failure can occur before inference, after a tool request has been issued, or inside a tool that calls a rate-limited service. A tool may finish independently, run in the background, or leave partial effects. The handoff flags recorded requests without a terminal result, background acknowledgements, and tool results containing an explicit quota error. It carries their tool name and a recognized test command when available. The receiver should reconcile the real process, files, or service before retrying. A request missing from the native log has no tool state to recover.
+
 The setup script travels with the installed skill and provisions a private environment for the checksum-pinned adapter wheel. New device-wide setup is user-authorized once. Single-checkout setup remains available.
 
 ## Verification protocol

@@ -6,7 +6,7 @@ import re
 import shlex
 import subprocess
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any, Literal, TypedDict
 
 FAILURE = re.compile(
     r"\b(?:fail(?:ed|ure)?|error|assertion|expected|actual|received)\b|^(?:not ok\b|✖\s)",
@@ -18,11 +18,33 @@ PRIVATE = re.compile(
     re.I,
 )
 TEST_ARGUMENT = re.compile(r"[\w./:=+@-]{1,120}")
+TOOL_LABEL = re.compile(r"[\w.-]{1,100}")
+BACKGROUND = re.compile(
+    r"\b(?:running in background|process running with session id|background task (?:started|running))\b",
+    re.I,
+)
+QUOTA_ERROR = re.compile(
+    r"\b(?:HTTP\s+(?:status\s+)?429|429\s+too many requests|insufficient_quota|"
+    r"quota\s+(?:exhausted|exceeded)|rate[- ]limit(?:ed|\s+exceeded))\b",
+    re.I,
+)
 
 
 class RepositoryState(TypedDict):
     head: str
     changes: list[str]
+
+
+class TestOutcome(TypedDict, total=False):
+    test: str
+    exit: int | None
+    failure: list[str]
+
+
+class OpenToolCall(TypedDict, total=False):
+    tool: str
+    test: str
+    status: Literal["unconfirmed", "quota error"]
 
 
 def git(project: Path, *args: str) -> str:
@@ -66,9 +88,16 @@ def test_command(value: Any) -> str | None:
     return None
 
 
-def test_evidence(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def recorded_output(event: dict[str, Any]) -> str:
+    return "\n".join(
+        output for key in ("tool_output", "stderr", "stdout")
+        if isinstance(output := event.get(key), str)
+    )
+
+
+def test_evidence(events: list[dict[str, Any]]) -> list[TestOutcome]:
     commands: dict[str, str] = {}
-    outcomes: list[dict[str, Any]] = []
+    outcomes: list[TestOutcome] = []
     for event in events:
         call_id = event.get("tool_call_id")
         if not isinstance(call_id, str):
@@ -83,10 +112,7 @@ def test_evidence(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
         source = raw if isinstance(raw, dict) else {}
         result = source.get("toolUseResult")
         result = result if isinstance(result, dict) else {}
-        content = " ".join(
-            output for key in ("tool_output", "stderr", "stdout")
-            if isinstance(output := event.get(key), str)
-        )
+        content = recorded_output(event)
         exit_code = event.get("exit_code")
         if type(exit_code) is not int:
             exit_code = result.get("return_code")
@@ -98,8 +124,33 @@ def test_evidence(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if (text := line.strip()) and FAILURE.search(text) and not PRIVATE.search(text)
         ]
         if exit_code is not None or failure_lines:
-            outcome = {"test": commands[call_id], "exit": exit_code}
+            outcome: TestOutcome = {"test": commands[call_id], "exit": exit_code}
             if exit_code != 0 and failure_lines:
                 outcome["failure"] = list(dict.fromkeys(failure_lines))[:3]
             outcomes.append(outcome)
     return outcomes[-3:]
+
+
+def open_tool_calls(events: list[dict[str, Any]]) -> list[OpenToolCall]:
+    pending: dict[str, OpenToolCall] = {}
+    for event in events:
+        call_id = event.get("tool_call_id")
+        if not isinstance(call_id, str):
+            continue
+        if event.get("kind") == "tool_call":
+            name = event.get("tool_name")
+            entry: OpenToolCall = {
+                "tool": name if isinstance(name, str) and TOOL_LABEL.fullmatch(name) else "tool",
+                "status": "unconfirmed",
+            }
+            command = test_command(event.get("command"))
+            if command:
+                entry["test"] = command
+            pending[call_id] = entry
+        elif event.get("kind") == "tool_result" and call_id in pending:
+            result = recorded_output(event)
+            if QUOTA_ERROR.search(result):
+                pending[call_id]["status"] = "quota error"
+            elif not BACKGROUND.search(result):
+                pending.pop(call_id, None)
+    return list(pending.values())[-3:]

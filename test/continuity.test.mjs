@@ -180,3 +180,30 @@ test('a real failed test and dirty file survive beyond 48 hours and transcript d
   rmSync(transcript);
   assert.match(event('codex', 'continue'), /Recorded test outcome:.*"exit": 1/);
 });
+
+test('quota interruption hands over dirty files and unconfirmed tool requests without their arguments', { skip: !voyagerAvailable }, (t) => {
+  const { base, project, event } = setup(t);
+  const transcript = join(base, `rollout-${codexSession}.jsonl`);
+  writeFileSync(join(project, 'partly-written.txt'), 'this file already exists');
+  const native = (payload) => ({ type: 'response_item', payload });
+  const entries = [
+    { type: 'session_meta', payload: { id: codexSession, cwd: project, source: 'cli' } },
+    native({ type: 'function_call', name: 'apply_patch', call_id: 'incomplete', arguments: '{"patch":"very private raw argument"}' }),
+    native({ type: 'function_call', name: 'exec_command', call_id: 'background', arguments: '{"cmd":"node --test flags.test.mjs"}' }),
+    native({ type: 'function_call_output', call_id: 'background', output: 'Process running with session ID 123' }),
+    native({ type: 'function_call', name: 'finished_tool', call_id: 'complete', arguments: '{}' }),
+    native({ type: 'function_call_output', call_id: 'complete', output: 'Exit code: 0\nOutput:\ncomplete' }),
+    native({ type: 'function_call', name: 'external_service', call_id: 'quota', arguments: '{"body":"very private raw argument"}' }),
+    native({ type: 'function_call_output', call_id: 'quota', output: 'Exit code: 1\nOutput:\nHTTP 429 Too Many Requests' }),
+    { type: 'event_msg', payload: { type: 'error', message: '429 quota error' } },
+  ];
+  writeFileSync(transcript, entries.map((entry) => JSON.stringify(entry)).join('\n') + '\n');
+  event('codex', 'Finish the file update.', { transcript });
+  const handoff = event('claude', 'continue');
+  assert.match(handoff, /partly-written\.txt/);
+  assert.match(handoff, /Tool effects need verification.*Check the actual process/);
+  assert.match(handoff, /Tool request to check:.*apply_patch.*unconfirmed/);
+  assert.match(handoff, /Tool request to check:.*node --test flags\.test\.mjs/);
+  assert.match(handoff, /Tool request to check:.*external_service.*quota error/);
+  assert.doesNotMatch(handoff, /very private raw argument|finished_tool/);
+});
