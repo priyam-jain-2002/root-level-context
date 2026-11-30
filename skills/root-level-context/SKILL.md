@@ -1,7 +1,9 @@
 ---
 name: root-level-context
-description: Set up automatic work continuation between Codex and Claude Code in the same checkout, including when the source provider runs out of credits. Save or resume named local checkpoints for other clients.
+description: Hand off coding tasks between Codex and Claude Code in the same Git checkout. Set up automatic session continuity after a tool switch, quota limit or interruption, verify that hooks can load a handoff, or save and resume a named local task checkpoint.
 ---
+
+[Skill guide and example prompt](https://priyamjain.me/skills/root-level-context/).
 
 When asked to set up or verify automatic switching, follow [automatic continuation](references/automatic.md). Use one-checkout setup by default, or device-wide setup when the user approves recording recent activity in all of their local Git checkouts. Open the other client in the same checkout and say “continue.”
 

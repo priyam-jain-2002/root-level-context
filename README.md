@@ -1,6 +1,8 @@
-# Root-level context
+# Root-level context for Codex and Claude Code handoffs
 
 Continue the latest work between Codex and Claude Code by opening the other client in the same checkout and saying **continue**. Native hooks record the submitted request before model inference, so context can survive a quota failure. Named checkpoints remain available for other clients.
+
+[Skill guide](https://priyamjain.me/skills/root-level-context/) · [skills.sh listing](https://www.skills.sh/priyam-jain-2002/root-level-context/root-level-context)
 
 ## Install with skills.sh
 
