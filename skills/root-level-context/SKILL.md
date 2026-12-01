@@ -1,6 +1,6 @@
 ---
 name: root-level-context
-description: Hand off coding tasks between Codex and Claude Code in the same Git checkout. Set up automatic session continuity after a tool switch, quota limit or interruption, verify that hooks can load a handoff, or save and resume a named local task checkpoint.
+description: Share local coding-agent context and memory between Codex and Claude Code in the same Git checkout. Use for cross-agent handoffs, context sync, automatic session continuity after tool switches, quota limits or interruptions, and saving or resuming named local task checkpoints. Verify hook setup before claiming automatic continuation.
 ---
 
 [Skill guide and example prompt](https://priyamjain.me/skills/root-level-context/).
